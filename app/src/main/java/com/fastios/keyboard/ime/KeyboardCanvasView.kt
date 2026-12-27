@@ -139,12 +139,28 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
     private fun dp(v: Float): Float = v * density
 
+    private fun isLandscape(): Boolean =
+        resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+
+    fun onOrientationChanged() {
+        invalidateCache()
+        requestLayout()
+    }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
-        val padTop = dp(8f)
-        val padBottom = dp(8f)
-        val rowGap = dp(9f)
-        val totalH = (padTop + padBottom + 4 * dp(keyHeightDp) + 3 * rowGap).toInt()
+        val landscape = isLandscape()
+        val padTop = dp(if (landscape) 4f else 8f)
+        val padBottom = dp(if (landscape) 4f else 8f)
+        val rowGap = dp(if (landscape) 5f else 9f)
+        val effRowH = if (landscape) {
+            val maxCanvasPx = resources.displayMetrics.heightPixels * 0.40f
+            val maxRowPx = ((maxCanvasPx - padTop - padBottom - 3 * rowGap) / 4f).coerceIn(dp(24f), dp(33f))
+            dp(keyHeightDp * 0.62f).coerceIn(dp(24f), maxRowPx)
+        } else {
+            dp(keyHeightDp)
+        }
+        val totalH = (padTop + padBottom + 4 * effRowH + 3 * rowGap).toInt()
         setMeasuredDimension(w, totalH)
     }
 
@@ -158,11 +174,12 @@ class KeyboardCanvasView(context: Context) : View(context) {
         keyBoxes.clear()
         if (w <= 0 || h <= 0) return
 
-        val padH = dp(3.5f)
-        val padTop = dp(8f)
-        val padBottom = dp(8f)
-        val keyGapX = dp(5f)
-        val rowGapY = dp(9f)
+        val landscape = isLandscape()
+        val padH = dp(if (landscape) 24f else 3.5f)
+        val padTop = dp(if (landscape) 4f else 8f)
+        val padBottom = dp(if (landscape) 4f else 8f)
+        val keyGapX = dp(if (landscape) 6f else 5f)
+        val rowGapY = dp(if (landscape) 5f else 9f)
         val rowH = (h - padTop - padBottom - 3 * rowGapY) / 4f
         val rows = GboardUsLayout.rows(layoutMode, shifted)
 

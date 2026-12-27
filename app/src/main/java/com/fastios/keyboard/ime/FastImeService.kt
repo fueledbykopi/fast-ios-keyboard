@@ -4,9 +4,11 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Build
+import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -215,6 +217,18 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         rootContainer?.requestApplyInsets()
     }
 
+    private fun isLandscape(): Boolean =
+        resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    override fun onEvaluateFullscreenMode(): Boolean = false
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyCurrentTheme()
+        keyboardView?.onOrientationChanged()
+        rootContainer?.requestApplyInsets()
+    }
+
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
         exitInlineSearch()
@@ -233,6 +247,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
     private fun computeBottomClearancePx(navInsetBottom: Int): Int {
         if (navInsetBottom > 0) lastNavInsetBottomPx = navInsetBottom
+        if (isLandscape()) return 0
         val systemNavPx = if (lastNavInsetBottomPx > 0) {
             lastNavInsetBottomPx
         } else {
@@ -245,7 +260,14 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
     private fun applyCurrentTheme() {
         val theme = prefs.currentTheme()
         rootContainer?.setBackgroundColor(theme.bgColor)
-        topBar?.setBackgroundColor(theme.topBarBg)
+        topBar?.let { bar ->
+            bar.setBackgroundColor(theme.topBarBg)
+            val barH = dp(if (isLandscape()) 34 else 48)
+            if (bar.layoutParams.height != barH) {
+                bar.layoutParams.height = barH
+                bar.requestLayout()
+            }
+        }
         bottomInsetSpacer?.let { sp ->
             sp.setBackgroundColor(theme.bgColor)
             val targetH = computeBottomClearancePx(lastNavInsetBottomPx)
@@ -450,9 +472,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             KeyType.EMOJI -> togglePanel(PanelType.EMOJI)
 
             KeyType.BACKSPACE -> {
-                lastDeletedUndo = ""
-                ic.deleteSurroundingText(1, 0)
-                refreshSuggestions()
+                performBackspace()
             }
 
             KeyType.SPACE -> {
@@ -471,12 +491,26 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
                     predictor.learnWordAsync(curr, prev)
                 }
                 lastDeletedUndo = ""
-                val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION)
-                    ?: EditorInfo.IME_ACTION_NONE
-                if (action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
-                    ic.performEditorAction(action)
+                val info = currentInputEditorInfo
+                val isMultiLine = info != null && (info.inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+                val noEnterAction = info != null && (info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
+                val action = info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
+
+                if (!isMultiLine && !noEnterAction &&
+                    action != EditorInfo.IME_ACTION_NONE &&
+                    action != EditorInfo.IME_ACTION_UNSPECIFIED
+                ) {
+                    val handled = if (info != null && info.actionId != 0) {
+                        ic.performEditorAction(info.actionId)
+                    } else {
+                        ic.performEditorAction(action)
+                    }
+                    if (!handled) {
+                        sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+                    }
                 } else {
-                    ic.commitText("\n", 1)
+                    // Real KEYCODE_ENTER works reliably on EditText, Instagram/Facebook, WebViews & React Native
+                    sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
                 }
                 refreshSuggestions()
             }
@@ -491,6 +525,20 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
                 refreshSuggestions()
             }
         }
+    }
+
+    private fun performBackspace() {
+        val ic = currentInputConnection ?: return
+        val selected = try {
+            ic.getSelectedText(0)
+        } catch (_: Throwable) {
+            null
+        }
+        lastDeletedUndo = if (!selected.isNullOrEmpty()) selected.toString() else ""
+        // Hardware KEYCODE_DEL reliably deletes both highlighted selections (Instagram/Facebook/WebView/EditText)
+        // and single characters/emojis before the cursor
+        sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+        refreshSuggestions()
     }
 
     override fun onCursorMove(deltaSteps: Int) {
@@ -511,6 +559,17 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             return
         }
         val ic = currentInputConnection ?: return
+        val selected = try {
+            ic.getSelectedText(0)
+        } catch (_: Throwable) {
+            null
+        }
+        if (!selected.isNullOrEmpty()) {
+            lastDeletedUndo = selected.toString()
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+            refreshSuggestions()
+            return
+        }
         val before = ic.getTextBeforeCursor(64, 0)?.toString() ?: return
         if (before.isEmpty()) return
 
@@ -535,8 +594,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             }
             return
         }
-        currentInputConnection?.deleteSurroundingText(1, 0)
-        refreshSuggestions()
+        performBackspace()
     }
 
     // ---------- CENTERED LARGE SUGGESTION BAR ----------
