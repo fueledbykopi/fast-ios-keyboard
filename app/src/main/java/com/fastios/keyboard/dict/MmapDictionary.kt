@@ -7,10 +7,14 @@ import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
+import kotlin.math.abs
 
 /**
  * Zero-heap-copy memory-mapped binary dictionary (FKB1 format).
- * Supports O(log N) prefix search and O(log M) next-word bigram lookup.
+ * Supports:
+ * - O(log N) exact prefix search
+ * - O(log M) next-word bigram lookup
+ * - Fast QWERTY-aware Damerau-Levenshtein typo suggestions (< 1 ms, zero autocorrect)
  */
 class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : Closeable {
 
@@ -25,8 +29,15 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
     private var bigramsPos: Int = 16
     private var stringPoolPos: Int = 16
 
-    // Reusable scratch buffer to minimize allocations on keystrokes
+    // Letter bucket ranges [startIdx, endIdx) for 'a'..'z' so fuzzy scan is instant
+    private val bucketStart = IntArray(26) { -1 }
+    private val bucketEnd = IntArray(26) { -1 }
+
+    // Reusable buffers to avoid GC allocations on keystrokes
     private val scratch = ByteArray(64)
+    private val dpPrev2 = IntArray(52)
+    private val dpPrev1 = IntArray(52)
+    private val dpCurr = IntArray(52)
 
     init {
         try {
@@ -52,13 +63,42 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
                 bigramsPos = wordFreqsPos + wordCount * 2
                 buffer = mapped
                 fis = stream
+                buildLetterBuckets()
             } else {
                 stream.close()
             }
             afd.close()
         } catch (_: Throwable) {
-            // Safe fallback if asset unavailable
         }
+    }
+
+    private fun buildLetterBuckets() {
+        val buf = buffer ?: return
+        for (c in 0 until 26) {
+            val ch = ('a'.code + c).toByte()
+            val nextCh = ('a'.code + c + 1).toByte()
+            val start = lowerBoundSingleByte(buf, ch)
+            val end = lowerBoundSingleByte(buf, nextCh)
+            if (start < end) {
+                bucketStart[c] = start
+                bucketEnd[c] = end
+            }
+        }
+    }
+
+    private fun lowerBoundSingleByte(buf: MappedByteBuffer, target: Byte): Int {
+        var lo = 0
+        var hi = wordCount
+        val t = target.toInt() and 0xFF
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            val relOff = buf.getInt(wordOffsetsPos + mid * 4)
+            val pos = stringPoolPos + relOff
+            val len = buf.get(pos).toInt() and 0xFF
+            val first = if (len > 0) buf.get(pos + 1).toInt() and 0xFF else 0
+            if (first < t) lo = mid + 1 else hi = mid
+        }
+        return lo
     }
 
     private fun readWord(id: Int): String {
@@ -71,6 +111,12 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
             scratch[i] = buf.get(pos + 1 + i)
         }
         return String(scratch, 0, safeLen, StandardCharsets.UTF_8)
+    }
+
+    private fun readWordLen(id: Int): Int {
+        val buf = buffer ?: return 0
+        val relOff = buf.getInt(wordOffsetsPos + id * 4)
+        return buf.get(stringPoolPos + relOff).toInt() and 0xFF
     }
 
     private fun readFreq(id: Int): Int {
@@ -125,22 +171,16 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         if (buffer == null || wordCount == 0 || prefixLower.isEmpty()) return emptyList()
         val prefixBytes = prefixLower.toByteArray(StandardCharsets.UTF_8)
 
-        // Binary search for lower bound
         var lo = 0
         var hi = wordCount
         while (lo < hi) {
             val mid = (lo + hi) ushr 1
-            if (compareWordWithPrefix(mid, prefixBytes) < 0) {
-                lo = mid + 1
-            } else {
-                hi = mid
-            }
+            if (compareWordWithPrefix(mid, prefixBytes) < 0) lo = mid + 1 else hi = mid
         }
 
-        // Scan up to 140 matching entries to pick highest-frequency words quickly
         val results = ArrayList<ScoredWord>(limit + 1)
         var idx = lo
-        val maxScan = minOf(wordCount, lo + 140)
+        val maxScan = minOf(wordCount, lo + 160)
         while (idx < maxScan && startsWithPrefix(idx, prefixBytes)) {
             val freq = readFreq(idx)
             if (results.size < limit || freq > results.last().score) {
@@ -154,13 +194,69 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         return results
     }
 
+    /**
+     * Fast typo-tolerant fuzzy suggestion (handles missing/extra/transposed/neighbor-key typos).
+     * Scans only buckets for the first letter and its immediate QWERTY neighbors.
+     */
+    fun suggestFuzzy(typedLower: String, limit: Int = 4): List<ScoredWord> {
+        if (buffer == null || wordCount == 0 || typedLower.length < 2 || typedLower.length > 28) {
+            return emptyList()
+        }
+        val firstChar = typedLower[0]
+        if (firstChar !in 'a'..'z') return emptyList()
+
+        val maxCost = if (typedLower.length <= 4) 2 else 4 // cost units: 1 = neighbor typo, 2 = full edit
+        val maxLenDiff = if (typedLower.length <= 4) 1 else 2
+
+        val bucketsToScan = ArrayList<Int>(6)
+        bucketsToScan.add(firstChar - 'a')
+        // Also check QWERTY neighbors of first letter (in case user mistyped the very first char)
+        for (nb in qwertyNeighbors(firstChar)) {
+            if (nb in 'a'..'z') bucketsToScan.add(nb - 'a')
+        }
+        // If user swapped first two chars (e.g. "eslamat" -> "selamat"), also check second char's bucket
+        val secondChar = typedLower[1]
+        if (secondChar in 'a'..'z' && (secondChar - 'a') !in bucketsToScan) {
+            bucketsToScan.add(secondChar - 'a')
+        }
+
+        val results = ArrayList<ScoredWord>(limit + 1)
+        val typedLen = typedLower.length
+
+        for (b in bucketsToScan) {
+            val start = bucketStart[b]
+            val end = bucketEnd[b]
+            if (start < 0) continue
+
+            val firstCharPenalty = if (b == firstChar - 'a') 0 else 1
+            for (idx in start until end) {
+                val candLen = readWordLen(idx)
+                if (abs(candLen - typedLen) > maxLenDiff || candLen < 2 || candLen > 48) continue
+
+                val cand = readWord(idx)
+                if (cand == typedLower) continue
+
+                val cost = weightedDamerauDistance(typedLower, cand, maxCost)
+                if (cost in 1..maxCost) {
+                    val freq = readFreq(idx)
+                    // Lower edit cost & higher word frequency win
+                    val effectiveCost = cost + firstCharPenalty
+                    val score = (freq * 10) / (effectiveCost * effectiveCost + 2)
+                    if (results.size < limit || score > results.last().score) {
+                        insertTopK(results, ScoredWord(cand, score), limit)
+                    }
+                }
+            }
+        }
+        return results
+    }
+
     fun suggestNextWords(prevWordLower: String, limit: Int = 4): List<ScoredWord> {
         val buf = buffer ?: return emptyList()
         if (bigramCount == 0 || prevWordLower.isEmpty()) return emptyList()
         val prevId = findWordId(prevWordLower)
         if (prevId < 0) return emptyList()
 
-        // Binary search lower bound in bigrams (sorted by prevId, -freq)
         var lo = 0
         var hi = bigramCount
         while (lo < hi) {
@@ -180,6 +276,51 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
             idx++
         }
         return out
+    }
+
+    /**
+     * Weighted Damerau-Levenshtein distance with early exit:
+     * - Exact char match: 0
+     * - QWERTY adjacent key substitution: 1
+     * - Non-adjacent substitution / insertion / deletion / transposition: 2
+     */
+    fun weightedDamerauDistance(a: String, b: String, maxCost: Int): Int {
+        val m = a.length
+        val n = b.length
+        if (m > 48 || n > 48) return maxCost + 1
+
+        for (j in 0..n) dpPrev1[j] = j * 2
+
+        for (i in 1..m) {
+            dpCurr[0] = i * 2
+            var rowMin = dpCurr[0]
+            val ai = a[i - 1]
+            for (j in 1..n) {
+                val bj = b[j - 1]
+                val subCost = when {
+                    ai == bj -> 0
+                    areQwertyNeighbors(ai, bj) -> 1
+                    else -> 2
+                }
+                var best = minOf(
+                    dpPrev1[j] + 2,       // deletion
+                    dpCurr[j - 1] + 2,    // insertion
+                    dpPrev1[j - 1] + subCost
+                )
+                // Adjacent transposition (e.g. "selmat" / "teh" -> "the")
+                if (i > 1 && j > 1 && ai == b[j - 2] && a[i - 2] == bj) {
+                    val trans = dpPrev2[j - 2] + 2
+                    if (trans < best) best = trans
+                }
+                dpCurr[j] = best
+                if (best < rowMin) rowMin = best
+            }
+            if (rowMin > maxCost) return maxCost + 1
+
+            System.arraycopy(dpPrev1, 0, dpPrev2, 0, n + 1)
+            System.arraycopy(dpCurr, 0, dpPrev1, 0, n + 1)
+        }
+        return dpPrev1[n]
     }
 
     private fun insertTopK(list: ArrayList<ScoredWord>, item: ScoredWord, k: Int) {
@@ -203,5 +344,23 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         }
         buffer = null
         fis = null
+    }
+
+    companion object {
+        private val NEIGHBORS = mapOf(
+            'q' to "wa", 'w' to "qesa", 'e' to "wrds", 'r' to "etfd", 't' to "rygf",
+            'y' to "tuhg", 'u' to "yijh", 'i' to "uokj", 'o' to "iplk", 'p' to "ol",
+            'a' to "qwsz", 's' to "awedxz", 'd' to "serfcx", 'f' to "drtgvc",
+            'g' to "ftyhbv", 'h' to "gyujnb", 'j' to "huikmn", 'k' to "jiolm", 'l' to "kop",
+            'z' to "asx", 'x' to "zsdc", 'c' to "xdfv", 'v' to "cfgb",
+            'b' to "vghn", 'n' to "bhjm", 'm' to "njk"
+        )
+
+        fun qwertyNeighbors(c: Char): String = NEIGHBORS[c] ?: ""
+
+        fun areQwertyNeighbors(a: Char, b: Char): Boolean {
+            val n = NEIGHBORS[a] ?: return false
+            return n.indexOf(b) >= 0
+        }
     }
 }

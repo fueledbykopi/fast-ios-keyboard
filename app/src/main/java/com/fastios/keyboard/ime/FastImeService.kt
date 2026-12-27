@@ -7,6 +7,7 @@ import android.content.Intent
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Build
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -14,9 +15,10 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.fastios.keyboard.data.FastKeyboardDb
 import com.fastios.keyboard.dict.PredictionEngine
 import com.fastios.keyboard.dict.SuggestionItem
@@ -26,9 +28,10 @@ import com.fastios.keyboard.ui.SettingsActivity
 /**
  * FastIOS Keyboard InputMethodService:
  * - Zero autocorrect, zero auto-capital
- * - Bilingual (ID + EN) mmap prediction + self-learning + Text Shortcuts
- * - Spacebar cursor control + Swipe Backspace word delete with Undo
- * - Lazy-loaded Pinned Clipboard & Emoji Search panels
+ * - Bilingual (ID + EN) mmap prediction + typo-tolerant fuzzy suggestions + self-learning
+ * - Big centered suggestion slots (48dp bar) for easy thumb reach
+ * - Navigation bar / swipe gesture pill inset protection
+ * - Real inline keyboard search for Emoji & Clipboard panels
  */
 class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
@@ -40,10 +43,19 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
     private var rootContainer: LinearLayout? = null
     private var topBar: LinearLayout? = null
     private var suggestionRow: LinearLayout? = null
+    private var inlineSearchSlot: FrameLayout? = null
     private var bodySlot: FrameLayout? = null
+    private var bottomInsetSpacer: View? = null
     private var keyboardView: KeyboardCanvasView? = null
     private var activeOverlayPanel: View? = null
+
+    private var leftClipBtn: TextView? = null
+    private var rightSettingsBtn: TextView? = null
+
     private var activePanelType: PanelType = PanelType.KEYS
+    private var inlineSearchMode: InlineSearchMode = InlineSearchMode.NONE
+    private var inlineSearchHolder: PanelsController.InlineSearchHolder? = null
+    private val inlineSearchQuery = StringBuilder()
 
     private var layoutMode: LayoutMode = LayoutMode.ALPHA
     private var shifted: Boolean = false
@@ -55,6 +67,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
     }
 
     private enum class PanelType { KEYS, CLIPBOARD, EMOJI }
+    private enum class InlineSearchMode { NONE, EMOJI, CLIPBOARD }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -68,9 +81,17 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             db = db,
             onCommitText = { text ->
                 currentInputConnection?.commitText(text, 1)
-                refreshSuggestions()
+                if (inlineSearchMode == InlineSearchMode.NONE) {
+                    refreshSuggestions()
+                }
             },
-            onClosePanel = { showPanel(PanelType.KEYS) }
+            onClosePanel = {
+                exitInlineSearch()
+                showPanel(PanelType.KEYS)
+            },
+            onStartInlineSearch = { isEmoji ->
+                startInlineSearch(if (isEmoji) InlineSearchMode.EMOJI else InlineSearchMode.CLIPBOARD)
+            }
         )
 
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -89,37 +110,38 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             setBackgroundColor(theme.bgColor)
         }
 
-        // Top Suggestion + Quick Toolbar
+        // Top Bar: [Clipboard] -- [3 BIG CENTERED SUGGESTIONS] -- [Settings]
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6), dp(4), dp(6), dp(4))
+            setPadding(dp(4), dp(4), dp(4), dp(4))
             setBackgroundColor(theme.topBarBg)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(42)
+                dp(48)
             )
         }
 
-        val scroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
-        }
+        val clipBtn = makeTopIcon("📋") { togglePanel(PanelType.CLIPBOARD) }
         val sugRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        }
+        val settingsBtn = makeTopIcon("⚙") { openSettings() }
+
+        bar.addView(clipBtn)
+        bar.addView(sugRow)
+        bar.addView(settingsBtn)
+
+        // Inline search slot (hidden unless searching Emoji or Clipboard)
+        val searchSlot = FrameLayout(this).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
-        scroll.addView(sugRow)
-        bar.addView(scroll)
-
-        // Compact right-side action buttons: Clipboard, Emoji, Settings
-        bar.addView(makeTopIcon("📋") { togglePanel(PanelType.CLIPBOARD) })
-        bar.addView(makeTopIcon("☺") { togglePanel(PanelType.EMOJI) })
-        bar.addView(makeTopIcon("⚙") { openSettings() })
 
         val slot = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -141,14 +163,39 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         }
         slot.addView(kb)
 
+        // Bottom spacer that keeps the bottom key row cleanly ABOVE the Android swipe gesture pill
+        val spacer = View(this).apply {
+            setBackgroundColor(theme.bgColor)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(16)
+            )
+        }
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val navBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+            val safeBottom = maxOf(navBottom + dp(4), dp(14))
+            if (spacer.layoutParams.height != safeBottom) {
+                spacer.layoutParams.height = safeBottom
+                spacer.requestLayout()
+            }
+            insets
+        }
+
         root.addView(bar)
+        root.addView(searchSlot)
         root.addView(slot)
+        root.addView(spacer)
 
         rootContainer = root
         topBar = bar
         suggestionRow = sugRow
+        inlineSearchSlot = searchSlot
         bodySlot = slot
+        bottomInsetSpacer = spacer
         keyboardView = kb
+        leftClipBtn = clipBtn
+        rightSettingsBtn = settingsBtn
 
         refreshSuggestions()
         return root
@@ -156,20 +203,21 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        // Strictly NO auto-capital: always start lowercase
         shifted = false
         layoutMode = LayoutMode.ALPHA
         lastDeletedUndo = ""
+        exitInlineSearch()
         showPanel(PanelType.KEYS)
         applyCurrentTheme()
         predictor.reloadCachesAsync()
         captureCurrentClipboard()
         refreshSuggestions()
+        rootContainer?.requestApplyInsets()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
-        // Release overlay panels immediately when keyboard hides to keep RAM ultra-low
+        exitInlineSearch()
         showPanel(PanelType.KEYS)
     }
 
@@ -185,6 +233,9 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         val theme = prefs.currentTheme()
         rootContainer?.setBackgroundColor(theme.bgColor)
         topBar?.setBackgroundColor(theme.topBarBg)
+        bottomInsetSpacer?.setBackgroundColor(theme.bgColor)
+        leftClipBtn?.setTextColor(theme.keyFg)
+        rightSettingsBtn?.setTextColor(theme.keyFg)
         keyboardView?.applyConfig(
             newTheme = theme,
             borders = prefs.keyBorders,
@@ -199,14 +250,15 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         return TextView(this).apply {
             text = symbol
             gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             setTextColor(prefs.currentTheme().keyFg)
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
             setOnClickListener { onClick() }
         }
     }
 
     private fun togglePanel(target: PanelType) {
+        exitInlineSearch()
         if (activePanelType == target) {
             showPanel(PanelType.KEYS)
         } else {
@@ -243,6 +295,39 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         }
     }
 
+    private fun startInlineSearch(mode: InlineSearchMode) {
+        val searchSlot = inlineSearchSlot ?: return
+        showPanel(PanelType.KEYS) // Keep KeyboardCanvasView visible so user can type!
+        inlineSearchMode = mode
+        inlineSearchQuery.setLength(0)
+
+        topBar?.visibility = View.GONE
+        searchSlot.removeAllViews()
+        val holder = panels.buildInlineSearchStrip(
+            theme = prefs.currentTheme(),
+            isEmoji = mode == InlineSearchMode.EMOJI,
+            onClearQuery = {
+                inlineSearchQuery.setLength(0)
+                inlineSearchHolder?.updateQuery("")
+            },
+            onExitSearch = { exitInlineSearch() }
+        )
+        inlineSearchHolder = holder
+        searchSlot.addView(holder.container)
+        searchSlot.visibility = View.VISIBLE
+    }
+
+    private fun exitInlineSearch() {
+        if (inlineSearchMode == InlineSearchMode.NONE) return
+        inlineSearchMode = InlineSearchMode.NONE
+        inlineSearchQuery.setLength(0)
+        inlineSearchHolder = null
+        inlineSearchSlot?.removeAllViews()
+        inlineSearchSlot?.visibility = View.GONE
+        topBar?.visibility = View.VISIBLE
+        refreshSuggestions()
+    }
+
     private fun openSettings() {
         val intent = Intent(this, SettingsActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -256,7 +341,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             val clip = cm.primaryClip ?: return
             if (clip.itemCount == 0) return
 
-            // Privacy: skip sensitive passwords/OTPs on Android 13+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val isSensitive = clip.description.extras?.getBoolean(
                     ClipDescription.EXTRA_IS_SENSITIVE, false
@@ -275,6 +359,50 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
     // ---------- KEYBOARD CALLBACKS ----------
 
     override fun onKeyPress(key: KeySpec) {
+        // Route keystrokes to live Emoji / Clipboard search when Inline Search Mode is active
+        if (inlineSearchMode != InlineSearchMode.NONE) {
+            when (key.type) {
+                KeyType.SHIFT -> {
+                    shifted = !shifted
+                    keyboardView?.setKeyboardState(layoutMode, shifted)
+                }
+                KeyType.SYMBOLS -> {
+                    layoutMode = LayoutMode.SYMBOLS_1
+                    shifted = false
+                    keyboardView?.setKeyboardState(layoutMode, shifted)
+                }
+                KeyType.SYMBOLS_MORE -> {
+                    layoutMode = LayoutMode.SYMBOLS_2
+                    keyboardView?.setKeyboardState(layoutMode, shifted)
+                }
+                KeyType.ALPHA -> {
+                    layoutMode = LayoutMode.ALPHA
+                    shifted = false
+                    keyboardView?.setKeyboardState(layoutMode, shifted)
+                }
+                KeyType.BACKSPACE -> {
+                    if (inlineSearchQuery.isNotEmpty()) {
+                        inlineSearchQuery.deleteCharAt(inlineSearchQuery.length - 1)
+                        inlineSearchHolder?.updateQuery(inlineSearchQuery.toString())
+                    }
+                }
+                KeyType.SPACE -> {
+                    inlineSearchQuery.append(' ')
+                    inlineSearchHolder?.updateQuery(inlineSearchQuery.toString())
+                }
+                KeyType.ENTER, KeyType.EMOJI -> exitInlineSearch()
+                KeyType.CHAR -> {
+                    inlineSearchQuery.append(key.output)
+                    if (shifted) {
+                        shifted = false
+                        keyboardView?.setKeyboardState(layoutMode, shifted)
+                    }
+                    inlineSearchHolder?.updateQuery(inlineSearchQuery.toString())
+                }
+            }
+            return
+        }
+
         val ic = currentInputConnection ?: return
         when (key.type) {
             KeyType.SHIFT -> {
@@ -308,7 +436,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             }
 
             KeyType.SPACE -> {
-                // Strictly NO autocorrect: commit exact space and learn the word the user typed
                 val (curr, prev) = readWordContext()
                 if (curr.isNotEmpty()) {
                     predictor.learnWordAsync(curr, prev)
@@ -337,7 +464,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             KeyType.CHAR -> {
                 lastDeletedUndo = ""
                 ic.commitText(key.output, 1)
-                // Single-shot shift release (never auto-re-enables)
                 if (shifted) {
                     shifted = false
                     keyboardView?.setKeyboardState(layoutMode, shifted)
@@ -348,6 +474,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
     }
 
     override fun onCursorMove(deltaSteps: Int) {
+        if (inlineSearchMode != InlineSearchMode.NONE) return
         val ic = currentInputConnection ?: return
         val keyCode = if (deltaSteps > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
         val count = kotlin.math.abs(deltaSteps).coerceAtMost(6)
@@ -358,14 +485,17 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
     }
 
     override fun onSwipeDeleteWord() {
+        if (inlineSearchMode != InlineSearchMode.NONE) {
+            inlineSearchQuery.setLength(0)
+            inlineSearchHolder?.updateQuery("")
+            return
+        }
         val ic = currentInputConnection ?: return
         val before = ic.getTextBeforeCursor(64, 0)?.toString() ?: return
         if (before.isEmpty()) return
 
         var i = before.length - 1
-        // Skip trailing spaces first
         while (i >= 0 && before[i].isWhitespace()) i--
-        // Then delete until previous whitespace
         while (i >= 0 && !before[i].isWhitespace()) i--
 
         val deleteCount = before.length - (i + 1)
@@ -378,11 +508,18 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
     }
 
     override fun onBackspaceRepeat() {
+        if (inlineSearchMode != InlineSearchMode.NONE) {
+            if (inlineSearchQuery.isNotEmpty()) {
+                inlineSearchQuery.deleteCharAt(inlineSearchQuery.length - 1)
+                inlineSearchHolder?.updateQuery(inlineSearchQuery.toString())
+            }
+            return
+        }
         currentInputConnection?.deleteSurroundingText(1, 0)
         refreshSuggestions()
     }
 
-    // ---------- PREDICTIONS & SUGGESTION BAR ----------
+    // ---------- CENTERED LARGE SUGGESTION BAR ----------
 
     private fun readWordContext(): Pair<String, String?> {
         val ic = currentInputConnection ?: return "" to null
@@ -405,23 +542,38 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         val row = suggestionRow ?: return
         val theme = prefs.currentTheme()
         val (curr, prev) = readWordContext()
-        val items = predictor.suggest(curr, prev, lastDeletedUndo.ifEmpty { null }, limit = 4)
+        val items = predictor.suggest(curr, prev, lastDeletedUndo.ifEmpty { null }, limit = 3)
 
         row.removeAllViews()
-        for (item in items) {
+        if (items.isEmpty()) return
+
+        // Place top suggestion in the center when there are 3 items (classic iOS/Gboard ergonomics)
+        val ordered = if (items.size == 3) listOf(items[1], items[0], items[2]) else items
+        val primaryIdx = if (items.size == 3) 1 else 0
+
+        for ((idx, item) in ordered.withIndex()) {
+            val isPrimary = idx == primaryIdx
             val chip = TextView(this).apply {
                 text = item.display
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
                 setTextColor(theme.chipFg)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setPadding(dp(10), dp(5), dp(10), dp(5))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isPrimary) 16f else 15f)
+                paint.isFakeBoldText = isPrimary
+                setPadding(dp(8), dp(6), dp(8), dp(6))
                 background = GradientDrawable().apply {
-                    setColor(theme.chipBg)
-                    cornerRadius = dp(7).toFloat()
+                    setColor(if (isPrimary) theme.keyBg else theme.chipBg)
+                    cornerRadius = dp(8).toFloat()
                 }
                 layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { marginEnd = dp(6) }
+                    0,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    1f
+                ).apply {
+                    marginStart = dp(3)
+                    marginEnd = dp(3)
+                }
                 setOnClickListener { applySuggestion(item, curr, prev) }
             }
             row.addView(chip)

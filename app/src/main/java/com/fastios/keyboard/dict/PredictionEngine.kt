@@ -18,7 +18,7 @@ data class SuggestionItem(
  * Ultra-fast bilingual (ID + EN) prediction engine:
  * - Strictly NO autocorrect and NO auto-capital
  * - Combines Text Shortcuts + Self-Learned User Words/Bigrams + mmap ID/EN Dictionary
- * - Runs all DB writes asynchronously on a single background thread
+ * - Typo-tolerant fuzzy suggestions (suggests corrections without ever auto-replacing)
  */
 class PredictionEngine(
     context: Context,
@@ -28,7 +28,6 @@ class PredictionEngine(
     private val mmapDict = MmapDictionary(context)
     private val ioExecutor = Executors.newSingleThreadExecutor()
 
-    // Lightweight in-memory caches (capped, ~200 KB total) for <0.5 ms lookups
     private val userWords = ConcurrentHashMap<String, Int>()
     private val shortcuts = ConcurrentHashMap<String, String>()
 
@@ -53,7 +52,6 @@ class PredictionEngine(
     fun learnWordAsync(word: String, prevWord: String?) {
         val clean = word.trim()
         if (clean.length < 2 || clean.length > 48) return
-        // Update in-memory cache immediately
         val current = userWords[clean] ?: 0
         if (userWords.size < 2500 || current > 0) {
             userWords[clean] = current + 1
@@ -70,7 +68,7 @@ class PredictionEngine(
         currentWord: String,
         prevWord: String?,
         undoText: String? = null,
-        limit: Int = 4
+        limit: Int = 3
     ): List<SuggestionItem> {
         val out = ArrayList<SuggestionItem>(limit + 1)
 
@@ -91,7 +89,7 @@ class PredictionEngine(
         if (lower.isNotEmpty()) {
             val exactShortcut = shortcuts[lower]
             if (exactShortcut != null) {
-                val preview = if (exactShortcut.length > 22) exactShortcut.take(22) + "…" else exactShortcut
+                val preview = if (exactShortcut.length > 20) exactShortcut.take(20) + "…" else exactShortcut
                 out.add(
                     SuggestionItem(
                         display = "⚡ $preview",
@@ -103,7 +101,7 @@ class PredictionEngine(
             } else {
                 for ((trig, exp) in shortcuts) {
                     if (trig.startsWith(lower) && out.size < limit) {
-                        val preview = if (exp.length > 18) exp.take(18) + "…" else exp
+                        val preview = if (exp.length > 16) exp.take(16) + "…" else exp
                         out.add(
                             SuggestionItem(
                                 display = "⚡ $trig → $preview",
@@ -118,21 +116,42 @@ class PredictionEngine(
             }
         }
 
-        // 2. Prefix completion when typing a word
+        // 2. Prefix completion + Typo-tolerant fuzzy suggestions when typing a word
         if (lower.isNotEmpty()) {
             val merged = LinkedHashMap<String, Int>()
 
-            // Boost learned user words strongly so personal vocabulary wins
+            // 2a. Learned user words (exact prefix)
             for ((w, freq) in userWords) {
                 if (w.lowercase().startsWith(lower) && !w.equals(currentWord, ignoreCase = true)) {
-                    merged[w] = 100_000 + freq * 500
+                    merged[w] = 120_000 + freq * 500
                 }
             }
 
-            // Merge mmap ID + EN dictionary matches
-            for (m in mmapDict.suggestPrefix(lower, limit + 3)) {
+            // 2b. mmap ID + EN exact prefix matches
+            for (m in mmapDict.suggestPrefix(lower, limit + 2)) {
                 if (!merged.containsKey(m.word)) {
-                    merged[m.word] = m.score
+                    merged[m.word] = 60_000 + m.score
+                }
+            }
+
+            // 2c. Typo-tolerant fuzzy suggestions (e.g. "selmat" -> "selamat", "bida" -> "bisa", "kyeboard" -> "keyboard")
+            if (lower.length >= 2 && merged.size < limit) {
+                val maxCost = if (lower.length <= 4) 2 else 4
+                // Check learned user words for typos too
+                for ((w, freq) in userWords) {
+                    val wl = w.lowercase()
+                    if (wl == lower || merged.containsKey(w)) continue
+                    if (kotlin.math.abs(wl.length - lower.length) > 2) continue
+                    val dist = mmapDict.weightedDamerauDistance(lower, wl, maxCost)
+                    if (dist in 1..maxCost) {
+                        merged[w] = (50_000 + freq * 200) / (dist + 1)
+                    }
+                }
+                // Check mmap ID + EN dictionary for typos
+                for (f in mmapDict.suggestFuzzy(lower, limit + 2)) {
+                    if (!merged.containsKey(f.word)) {
+                        merged[f.word] = f.score
+                    }
                 }
             }
 
@@ -155,7 +174,6 @@ class PredictionEngine(
             val prevLower = prevWord.lowercase()
             val seen = HashSet<String>()
 
-            // User learned bigrams first
             for ((nextW, _) in db.getUserBigrams(prevLower, limit)) {
                 if (out.size >= limit) break
                 if (seen.add(nextW.lowercase())) {
@@ -169,7 +187,6 @@ class PredictionEngine(
                 }
             }
 
-            // Dictionary bigrams next
             for (b in mmapDict.suggestNextWords(prevLower, limit)) {
                 if (out.size >= limit) break
                 if (seen.add(b.word)) {
