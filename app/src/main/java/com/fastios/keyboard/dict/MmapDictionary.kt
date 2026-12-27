@@ -194,27 +194,42 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         return if (id >= 0) readLang(id) else 0
     }
 
-    /**
-     * Returns a 26-bit mask of the most likely next characters ('a'..'z') for Dynamic Hit-Box.
-     * Zero heap allocations, O(log N) + small scan.
-     */
-    fun getLikelyNextCharMask(prefixLower: String): Int {
-        val buf = buffer ?: return 0
-        if (wordCount == 0 || prefixLower.isEmpty()) return 0
-        val prefixBytes = prefixLower.toByteArray(StandardCharsets.UTF_8)
+    private fun prefixLowerBound(prefixBytes: ByteArray): Int {
         var lo = 0
         var hi = wordCount
         while (lo < hi) {
             val mid = (lo + hi) ushr 1
             if (compareWordWithPrefix(mid, prefixBytes) < 0) lo = mid + 1 else hi = mid
         }
+        return lo
+    }
 
-        // Track top 4 highest-frequency next chars so hit-box expansion stays focused
+    private fun prefixUpperBound(loStart: Int, prefixBytes: ByteArray): Int {
+        var lo = loStart
+        var hi = wordCount
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (startsWithPrefix(mid, prefixBytes)) lo = mid + 1 else hi = mid
+        }
+        return lo
+    }
+
+    /**
+     * Returns a 26-bit mask of the most likely next characters ('a'..'z') for Dynamic Hit-Box.
+     */
+    fun getLikelyNextCharMask(prefixLower: String): Int {
+        val buf = buffer ?: return 0
+        if (wordCount == 0 || prefixLower.isEmpty()) return 0
+        val prefixBytes = prefixLower.toByteArray(StandardCharsets.UTF_8)
+        val lo = prefixLowerBound(prefixBytes)
+        val hi = prefixUpperBound(lo, prefixBytes)
+        if (lo >= hi) return 0
+
         val charScores = IntArray(26)
-        var idx = lo
-        val maxScan = minOf(wordCount, lo + 180)
         val pLen = prefixBytes.size
-        while (idx < maxScan && startsWithPrefix(idx, prefixBytes)) {
+        val step = if (hi - lo > 1200) (hi - lo) / 1200 else 1
+        var idx = lo
+        while (idx < hi) {
             val relOff = buf.getInt(wordOffsetsPos + idx * 4)
             val pos = stringPoolPos + relOff
             val len = buf.get(pos).toInt() and 0xFF
@@ -225,7 +240,7 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
                     if (f > charScores[nextCh]) charScores[nextCh] = f
                 }
             }
-            idx++
+            idx += step
         }
 
         var mask = 0
@@ -243,32 +258,50 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         return mask
     }
 
+    /**
+     * Exact full-range prefix completion: scans the entire [lo, hi) prefix range reading only
+     * 2-byte freq + 1-byte lang (zero String allocations) and materializes Strings ONLY for top-K.
+     */
     fun suggestPrefix(prefixLower: String, preferredLang: Int = 0, limit: Int = 5): List<ScoredWord> {
         if (buffer == null || wordCount == 0 || prefixLower.isEmpty()) return emptyList()
         val prefixBytes = prefixLower.toByteArray(StandardCharsets.UTF_8)
+        val lo = prefixLowerBound(prefixBytes)
+        val hi = prefixUpperBound(lo, prefixBytes)
+        if (lo >= hi) return emptyList()
 
-        var lo = 0
-        var hi = wordCount
-        while (lo < hi) {
-            val mid = (lo + hi) ushr 1
-            if (compareWordWithPrefix(mid, prefixBytes) < 0) lo = mid + 1 else hi = mid
-        }
+        val pLen = prefixBytes.size
+        val topIds = IntArray(limit) { -1 }
+        val topScores = IntArray(limit) { -1 }
+        var count = 0
 
-        val results = ArrayList<ScoredWord>(limit + 1)
-        var idx = lo
-        val maxScan = minOf(wordCount, lo + 260)
-        while (idx < maxScan && startsWithPrefix(idx, prefixBytes)) {
-            val word = readWord(idx)
-            if (word != prefixLower) {
-                var score = readFreq(idx)
-                if (preferredLang != 0 && (readLang(idx) and preferredLang) != 0) {
-                    score += 9000
+        for (idx in lo until hi) {
+            // Skip exact match (same length as prefix)
+            if (readWordLen(idx) == pLen) continue
+            var score = readFreq(idx)
+            if (preferredLang != 0 && (readLang(idx) and preferredLang) != 0) {
+                score += 9000
+            }
+            if (count < limit || score > topScores[count - 1]) {
+                var pos = count - 1
+                while (pos >= 0 && topScores[pos] < score) {
+                    if (pos + 1 < limit) {
+                        topIds[pos + 1] = topIds[pos]
+                        topScores[pos + 1] = topScores[pos]
+                    }
+                    pos--
                 }
-                if (results.size < limit || score > results.last().score) {
-                    insertTopK(results, ScoredWord(word, score), limit)
+                val insertAt = pos + 1
+                if (insertAt < limit) {
+                    topIds[insertAt] = idx
+                    topScores[insertAt] = score
+                    if (count < limit) count++
                 }
             }
-            idx++
+        }
+
+        val results = ArrayList<ScoredWord>(count)
+        for (i in 0 until count) {
+            results.add(ScoredWord(readWord(topIds[i]), topScores[i]))
         }
         return results
     }

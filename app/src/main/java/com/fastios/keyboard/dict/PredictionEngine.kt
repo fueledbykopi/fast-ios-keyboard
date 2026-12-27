@@ -220,6 +220,25 @@ class PredictionEngine(
                     )
                 }
             }
+
+            // Smart fallback so suggestion bar is never blank after Space
+            val fallbacks = if (preferredLang == MmapDictionary.LANG_EN) {
+                listOf("the", "to", "and")
+            } else {
+                listOf("yang", "di", "dan")
+            }
+            for (fb in fallbacks) {
+                if (out.size >= limit) break
+                if (fb != prevLower && seen.add(fb)) {
+                    out.add(
+                        SuggestionItem(
+                            display = fb,
+                            insertText = "$fb ",
+                            replaceCurrentWord = false
+                        )
+                    )
+                }
+            }
         }
 
         return out

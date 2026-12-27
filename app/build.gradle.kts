@@ -11,8 +11,8 @@ android {
         applicationId = "com.fastios.keyboard"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.1.0"
+        versionCode = 6
+        versionName = "1.1.1"
 
         vectorDrawables {
             useSupportLibrary = false

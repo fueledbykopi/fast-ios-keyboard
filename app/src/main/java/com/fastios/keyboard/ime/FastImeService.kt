@@ -612,12 +612,14 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
         if (before.last().isWhitespace()) {
             val tokens = before.trimEnd().split(Regex("\\s+"))
-            val prev = tokens.lastOrNull()?.takeIf { it.isNotEmpty() }
+            val prev = tokens.lastOrNull()?.trim(',', '.', '!', '?', ';', ':', '"', '\'', '(', ')')?.takeIf { it.isNotEmpty() }
             return "" to prev
         } else {
             val tokens = before.split(Regex("\\s+"))
             val curr = tokens.lastOrNull().orEmpty()
-            val prev = if (tokens.size >= 2) tokens[tokens.size - 2] else null
+            val prev = if (tokens.size >= 2) {
+                tokens[tokens.size - 2].trim(',', '.', '!', '?', ';', ':', '"', '\'', '(', ')').takeIf { it.isNotEmpty() }
+            } else null
             return curr to prev
         }
     }
