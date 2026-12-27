@@ -1,0 +1,2 @@
+-keep class com.fastios.keyboard.ime.FastImeService { *; }
+-keep class com.fastios.keyboard.ui.SettingsActivity { *; }
