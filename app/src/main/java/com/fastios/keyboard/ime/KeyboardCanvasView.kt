@@ -2,7 +2,6 @@ package com.fastios.keyboard.ime
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -16,19 +15,20 @@ import android.view.MotionEvent
 import android.view.View
 import com.fastios.keyboard.theme.KeyboardTheme
 import com.fastios.keyboard.theme.ThemePresets
-import java.io.File
 import kotlin.math.abs
 
 /**
  * Single-View Canvas Keyboard engineered for extreme speed and minimal RAM:
  * - Caches static key grid into an offscreen Bitmap (RGB_565 in Fast Mode)
- * - Redraws ONLY pressed highlight/popup during typing (zero view-hierarchy overhead)
- * - Supports Spacebar cursor control & Swipe Backspace word deletion
+ * - Invisible Dynamic Hit-Box (4-byte bitmask) expands target area of likely next letters
+ * - Long-Press Shift (~380ms) activates CAPS LOCK
+ * - Spacebar cursor control & Swipe Backspace word deletion
  */
 class KeyboardCanvasView(context: Context) : View(context) {
 
     interface Listener {
         fun onKeyPress(key: KeySpec)
+        fun onShiftLongPress()
         fun onCursorMove(deltaSteps: Int)
         fun onSwipeDeleteWord()
         fun onBackspaceRepeat()
@@ -40,20 +40,16 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
     private var theme: KeyboardTheme = ThemePresets.presets.first()
     private var keyBorders: Boolean = true
-    private var keyHeightDp: Float = 46f
-    private var wallpaperPath: String? = null
-    private var wallpaperBrightness: Int = 55
+    private var keyHeightDp: Float = 48f
 
     private var layoutMode: LayoutMode = LayoutMode.ALPHA
-    private var shifted: Boolean = false
+    private var shiftState: ShiftState = ShiftState.OFF
+    private var likelyNextCharMask: Int = 0
 
     private val density = resources.displayMetrics.density
     private val keyBoxes = ArrayList<KeyBox>(40)
 
-    // Offscreen static cache (rebuilt only on size/theme/layout/shift change)
     private var staticCache: Bitmap? = null
-    private var wallpaperBitmap: Bitmap? = null
-    private var loadedWallpaperPath: String? = null
 
     // Reusable Paints (zero allocations in onDraw)
     private val bgPaint = Paint()
@@ -76,36 +72,33 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private var lastGestureX: Float = 0f
     private var isSpaceCursorDragging: Boolean = false
     private var isBackspaceSwiping: Boolean = false
+    private var shiftLongPressFired: Boolean = false
 
-    private val repeatHandler = Handler(Looper.getMainLooper())
+    private val holdHandler = Handler(Looper.getMainLooper())
     private val backspaceRepeater = object : Runnable {
         override fun run() {
             if (activeKey?.spec?.type == KeyType.BACKSPACE && !isBackspaceSwiping) {
                 listener?.onBackspaceRepeat()
-                repeatHandler.postDelayed(this, 55L)
+                holdHandler.postDelayed(this, 55L)
             }
+        }
+    }
+    private val shiftLongPressRunner = Runnable {
+        if (activeKey?.spec?.type == KeyType.SHIFT) {
+            shiftLongPressFired = true
+            listener?.onShiftLongPress()
         }
     }
 
     fun applyConfig(
         newTheme: KeyboardTheme,
         borders: Boolean,
-        heightDp: Float,
-        wallPath: String?,
-        wallBrightness: Int
+        heightDp: Float
     ) {
         val heightChanged = abs(keyHeightDp - heightDp) > 0.1f
         theme = newTheme
         keyBorders = borders
         keyHeightDp = heightDp
-        wallpaperPath = wallPath
-        wallpaperBrightness = wallBrightness
-
-        if (wallPath != loadedWallpaperPath || newTheme.id != ThemePresets.ID_CUSTOM_IMAGE) {
-            wallpaperBitmap?.recycle()
-            wallpaperBitmap = null
-            loadedWallpaperPath = null
-        }
 
         invalidateCache()
         if (heightChanged) {
@@ -115,21 +108,23 @@ class KeyboardCanvasView(context: Context) : View(context) {
         }
     }
 
-    fun setKeyboardState(mode: LayoutMode, isShifted: Boolean) {
-        if (layoutMode == mode && shifted == isShifted) return
+    fun setKeyboardState(mode: LayoutMode, newShiftState: ShiftState) {
+        if (layoutMode == mode && shiftState == newShiftState) return
         layoutMode = mode
-        shifted = isShifted
+        shiftState = newShiftState
         buildKeyGeometry(width, height)
         invalidateCache()
         invalidate()
     }
 
+    /** Updates invisible Dynamic Hit-Box bitmask (a=bit0 .. z=bit25) with zero allocations. */
+    fun setLikelyNextCharMask(mask: Int) {
+        likelyNextCharMask = mask
+    }
+
     fun releaseBitmaps() {
         staticCache?.recycle()
         staticCache = null
-        wallpaperBitmap?.recycle()
-        wallpaperBitmap = null
-        loadedWallpaperPath = null
     }
 
     private fun invalidateCache() {
@@ -181,9 +176,8 @@ class KeyboardCanvasView(context: Context) : View(context) {
         val keyGapX = dp(if (landscape) 6f else 5f)
         val rowGapY = dp(if (landscape) 5f else 9f)
         val rowH = (h - padTop - padBottom - 3 * rowGapY) / 4f
-        val rows = GboardUsLayout.rows(layoutMode, shifted)
+        val rows = GboardUsLayout.rows(layoutMode, shiftState)
 
-        // Exact 10-column Gboard unit width so letter keys in rows 1, 2, 3 have identical width
         val innerW = w - 2 * padH
         val unitKeyW = (innerW - 9 * keyGapX) / 10f
 
@@ -191,7 +185,6 @@ class KeyboardCanvasView(context: Context) : View(context) {
         for ((rowIdx, row) in rows.withIndex()) {
             val isStaggeredRow2 = (layoutMode == LayoutMode.ALPHA && rowIdx == 1)
             if (isStaggeredRow2) {
-                // 9 keys of exact unitKeyW centered with exact half-key offset on each side
                 val rowTotalW = 9 * unitKeyW + 8 * keyGapX
                 var x = (w - rowTotalW) / 2f
                 for (spec in row) {
@@ -215,15 +208,11 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private fun ensureStaticCache(w: Int, h: Int) {
         if (staticCache != null || w <= 0 || h <= 0) return
 
-        // Use 16-bit RGB_565 in Fast Mode to cut bitmap RAM in half!
         val config = if (theme.isFastMode) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
         val bmp = Bitmap.createBitmap(w, h, config)
         val c = Canvas(bmp)
 
-        // 1. Background (Custom photo / gradient / solid)
-        if (theme.id == ThemePresets.ID_CUSTOM_IMAGE && !wallpaperPath.isNullOrBlank()) {
-            drawWallpaper(c, w, h)
-        } else if (theme.bgGradientEnd != null) {
+        if (theme.bgGradientEnd != null) {
             bgPaint.shader = LinearGradient(
                 0f, 0f, w.toFloat(), h.toFloat(),
                 theme.bgColor, theme.bgGradientEnd!!, Shader.TileMode.CLAMP
@@ -234,7 +223,6 @@ class KeyboardCanvasView(context: Context) : View(context) {
             c.drawColor(theme.bgColor)
         }
 
-        // 2. Keys
         val radius = dp(theme.cornerRadiusDp)
         val shadowOffset = if (theme.isFastMode || theme.keyShadowColor == Color.TRANSPARENT) 0f else dp(1.2f)
 
@@ -243,47 +231,6 @@ class KeyboardCanvasView(context: Context) : View(context) {
         }
 
         staticCache = bmp
-    }
-
-    private fun drawWallpaper(c: Canvas, w: Int, h: Int) {
-        val path = wallpaperPath
-        if (wallpaperBitmap == null && path != null && File(path).exists()) {
-            wallpaperBitmap = decodeDownscaled(path, w, h)
-            loadedWallpaperPath = path
-        }
-        val wb = wallpaperBitmap
-        if (wb != null) {
-            val scale = maxOf(w.toFloat() / wb.width, h.toFloat() / wb.height)
-            val drawW = wb.width * scale
-            val drawH = wb.height * scale
-            val left = (w - drawW) / 2f
-            val top = (h - drawH) / 2f
-            tempRect.set(left, top, left + drawW, top + drawH)
-            c.drawBitmap(wb, null, tempRect, null)
-            // Brightness dimmer (like Gboard)
-            val dimAlpha = ((100 - wallpaperBrightness) * 2.55f).toInt().coerceIn(25, 220)
-            c.drawColor(Color.argb(dimAlpha, 0, 0, 0))
-        } else {
-            c.drawColor(theme.bgColor)
-        }
-    }
-
-    private fun decodeDownscaled(path: String, reqW: Int, reqH: Int): Bitmap? {
-        return try {
-            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(path, opts)
-            var sample = 1
-            while (opts.outWidth / sample > reqW * 2 && opts.outHeight / sample > reqH * 2) {
-                sample *= 2
-            }
-            val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.RGB_565
-            }
-            BitmapFactory.decodeFile(path, decodeOpts)
-        } catch (_: Throwable) {
-            null
-        }
     }
 
     private fun drawKeyOnCanvas(
@@ -296,11 +243,13 @@ class KeyboardCanvasView(context: Context) : View(context) {
         val spec = box.spec
         val r = box.rect
         val isEnter = spec.type == KeyType.ENTER
+        val isShift = spec.type == KeyType.SHIFT
         val isAction = spec.type != KeyType.CHAR && spec.type != KeyType.SPACE && !isEnter
 
         val bg = when {
             isEnter -> if (pressed) theme.keyPressedBg else theme.enterKeyBg
-            spec.type == KeyType.SHIFT && shifted -> theme.keyBg
+            isShift && shiftState == ShiftState.CAPS_LOCK -> theme.enterKeyBg
+            isShift && shiftState == ShiftState.SHIFTED -> theme.keyBg
             pressed -> theme.keyPressedBg
             !keyBorders && spec.type != KeyType.SPACE -> Color.TRANSPARENT
             isAction -> theme.actionKeyBg
@@ -310,13 +259,14 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
         val fg = when {
             isEnter -> theme.enterKeyFg
-            spec.type == KeyType.SHIFT && shifted -> theme.enterKeyBg
+            isShift && shiftState == ShiftState.CAPS_LOCK -> theme.enterKeyFg
+            isShift && shiftState == ShiftState.SHIFTED -> theme.enterKeyBg
             isAction && keyBorders -> theme.actionKeyFg
             else -> theme.keyFg
         }
 
         if (bg != Color.TRANSPARENT) {
-            if (shadowOffset > 0f && !pressed && (keyBorders || isEnter)) {
+            if (shadowOffset > 0f && !pressed && (keyBorders || isEnter || (isShift && shiftState == ShiftState.CAPS_LOCK))) {
                 shadowPaint.color = theme.keyShadowColor
                 tempRect.set(r.left, r.top + shadowOffset, r.right, r.bottom + shadowOffset)
                 c.drawRoundRect(tempRect, radius, radius, shadowPaint)
@@ -325,7 +275,6 @@ class KeyboardCanvasView(context: Context) : View(context) {
             c.drawRoundRect(r, radius, radius, keyPaint)
         }
 
-        // Label
         textPaint.color = fg
         textPaint.textSize = when (spec.type) {
             KeyType.SPACE -> dp(12.5f)
@@ -333,7 +282,8 @@ class KeyboardCanvasView(context: Context) : View(context) {
             KeyType.ENTER, KeyType.SHIFT, KeyType.BACKSPACE, KeyType.EMOJI -> dp(18.5f)
             KeyType.CHAR -> dp(20.5f)
         }
-        textPaint.isFakeBoldText = spec.type == KeyType.SYMBOLS || spec.type == KeyType.ALPHA || isEnter
+        textPaint.isFakeBoldText = spec.type == KeyType.SYMBOLS || spec.type == KeyType.ALPHA || isEnter ||
+            (isShift && shiftState == ShiftState.CAPS_LOCK)
         val fm = textPaint.fontMetrics
         val baseline = r.centerY() - (fm.ascent + fm.descent) / 2f
         c.drawText(spec.label, r.centerX(), baseline, textPaint)
@@ -347,10 +297,8 @@ class KeyboardCanvasView(context: Context) : View(context) {
         val pressed = activeKey ?: return
         val radius = dp(theme.cornerRadiusDp)
 
-        // Draw pressed state only for the active key
         drawKeyOnCanvas(canvas, pressed, pressed = true, radius = radius, shadowOffset = 0f)
 
-        // iOS floating key popup (explicitly disabled in Fast Theme for zero overdraw)
         if (!theme.isFastMode && pressed.spec.type == KeyType.CHAR) {
             val r = pressed.rect
             val popW = maxOf(r.width() * 1.35f, dp(42f))
@@ -375,12 +323,59 @@ class KeyboardCanvasView(context: Context) : View(context) {
         }
     }
 
+    /**
+     * Dynamic Hit-Box target resolution:
+     * - Direct center hits always win cleanly
+     * - Near key edges, likely next characters (from 4-byte FKB2 bitmask) get a subtle ~26%
+     *   effective target boost to prevent thumb misses without altering visual layout
+     */
     private fun findKeyAt(x: Float, y: Float): KeyBox? {
-        // Direct hit first
+        var directHit: KeyBox? = null
         for (box in keyBoxes) {
-            if (box.rect.contains(x, y)) return box
+            if (box.rect.contains(x, y)) {
+                directHit = box
+                break
+            }
         }
-        // Nearest key fallback (handles taps on tiny gaps between keys)
+
+        // If Dynamic Hit-Box is active on Alpha layout and tap is near the outer edge of a letter key,
+        // allow a slightly expanded magnetic pull to an immediately adjacent likely-next letter
+        if (layoutMode == LayoutMode.ALPHA && likelyNextCharMask != 0 &&
+            (directHit == null || directHit.spec.type == KeyType.CHAR)
+        ) {
+            val edgeMarginX = dp(9f)
+            val edgeMarginY = dp(8f)
+            val isNearEdge = directHit == null ||
+                x < directHit.rect.left + edgeMarginX ||
+                x > directHit.rect.right - edgeMarginX ||
+                y < directHit.rect.top + edgeMarginY ||
+                y > directHit.rect.bottom - edgeMarginY
+
+            if (isNearEdge) {
+                var best: KeyBox? = null
+                var bestScore = Float.MAX_VALUE
+                for (box in keyBoxes) {
+                    if (directHit != null && box.spec.type != KeyType.CHAR) continue
+                    val dx = x - box.rect.centerX()
+                    val dy = y - box.rect.centerY()
+                    var distSq = dx * dx + dy * dy
+                    if (box.spec.type == KeyType.CHAR && box.spec.output.length == 1) {
+                        val c = box.spec.output[0].lowercaseChar() - 'a'
+                        if (c in 0..25 && (likelyNextCharMask and (1 shl c)) != 0) {
+                            distSq *= 0.56f // ~25% invisible hit-box radius expansion
+                        }
+                    }
+                    if (distSq < bestScore) {
+                        bestScore = distSq
+                        best = box
+                    }
+                }
+                if (best != null) return best
+            }
+        }
+
+        if (directHit != null) return directHit
+
         var best: KeyBox? = null
         var bestDist = Float.MAX_VALUE
         for (box in keyBoxes) {
@@ -399,23 +394,26 @@ class KeyboardCanvasView(context: Context) : View(context) {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val idx = event.actionIndex
-                // If another char key was already held during fast typing, commit it immediately
                 val prev = activeKey
                 if (prev != null && prev.spec.type == KeyType.CHAR) {
                     listener?.onKeyPress(prev.spec)
                 }
-                repeatHandler.removeCallbacks(backspaceRepeater)
+                holdHandler.removeCallbacks(backspaceRepeater)
+                holdHandler.removeCallbacks(shiftLongPressRunner)
 
                 activePointerId = event.getPointerId(idx)
                 touchDownX = event.getX(idx)
                 lastGestureX = touchDownX
                 isSpaceCursorDragging = false
                 isBackspaceSwiping = false
+                shiftLongPressFired = false
 
                 val hit = findKeyAt(event.getX(idx), event.getY(idx))
                 activeKey = hit
                 if (hit?.spec?.type == KeyType.BACKSPACE) {
-                    repeatHandler.postDelayed(backspaceRepeater, 380L)
+                    holdHandler.postDelayed(backspaceRepeater, 380L)
+                } else if (hit?.spec?.type == KeyType.SHIFT) {
+                    holdHandler.postDelayed(shiftLongPressRunner, 380L)
                 }
                 invalidate()
                 return true
@@ -428,7 +426,6 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 val y = event.getY(idx)
                 val current = activeKey ?: return true
 
-                // Feature #1: Spacebar Cursor Control
                 if (current.spec.type == KeyType.SPACE) {
                     val stepPx = dp(14f)
                     if (!isSpaceCursorDragging && abs(x - touchDownX) > dp(16f)) {
@@ -446,12 +443,11 @@ class KeyboardCanvasView(context: Context) : View(context) {
                     return true
                 }
 
-                // Feature #2: Swipe Backspace (delete word-by-word)
                 if (current.spec.type == KeyType.BACKSPACE) {
                     val wordStepPx = dp(28f)
                     if (!isBackspaceSwiping && (touchDownX - x) > dp(24f)) {
                         isBackspaceSwiping = true
-                        repeatHandler.removeCallbacks(backspaceRepeater)
+                        holdHandler.removeCallbacks(backspaceRepeater)
                         lastGestureX = x
                         listener?.onSwipeDeleteWord()
                     } else if (isBackspaceSwiping && (lastGestureX - x) >= wordStepPx) {
@@ -461,9 +457,11 @@ class KeyboardCanvasView(context: Context) : View(context) {
                     return true
                 }
 
-                // Slide finger onto neighboring key smoothly
                 val movedHit = findKeyAt(x, y)
                 if (movedHit != null && movedHit != activeKey) {
+                    if (activeKey?.spec?.type == KeyType.SHIFT) {
+                        holdHandler.removeCallbacks(shiftLongPressRunner)
+                    }
                     activeKey = movedHit
                     invalidate()
                 }
@@ -473,26 +471,30 @@ class KeyboardCanvasView(context: Context) : View(context) {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val idx = event.actionIndex
                 if (event.getPointerId(idx) != activePointerId) return true
-                repeatHandler.removeCallbacks(backspaceRepeater)
+                holdHandler.removeCallbacks(backspaceRepeater)
+                holdHandler.removeCallbacks(shiftLongPressRunner)
 
                 val key = activeKey
-                if (key != null && !isSpaceCursorDragging && !isBackspaceSwiping) {
+                if (key != null && !isSpaceCursorDragging && !isBackspaceSwiping && !shiftLongPressFired) {
                     listener?.onKeyPress(key.spec)
                 }
                 activeKey = null
                 activePointerId = MotionEvent.INVALID_POINTER_ID
                 isSpaceCursorDragging = false
                 isBackspaceSwiping = false
+                shiftLongPressFired = false
                 invalidate()
                 return true
             }
 
             MotionEvent.ACTION_CANCEL -> {
-                repeatHandler.removeCallbacks(backspaceRepeater)
+                holdHandler.removeCallbacks(backspaceRepeater)
+                holdHandler.removeCallbacks(shiftLongPressRunner)
                 activeKey = null
                 activePointerId = MotionEvent.INVALID_POINTER_ID
                 isSpaceCursorDragging = false
                 isBackspaceSwiping = false
+                shiftLongPressFired = false
                 invalidate()
                 return true
             }

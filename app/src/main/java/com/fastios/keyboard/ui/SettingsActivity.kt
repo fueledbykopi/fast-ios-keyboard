@@ -2,8 +2,6 @@ package com.fastios.keyboard.ui
 
 import android.app.Activity
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -24,14 +22,12 @@ import android.widget.Toast
 import com.fastios.keyboard.data.FastKeyboardDb
 import com.fastios.keyboard.theme.ThemePrefs
 import com.fastios.keyboard.theme.ThemePresets
-import java.io.File
-import java.io.FileOutputStream
 
 /**
- * Ultra-lightweight Settings Activity (native Android widgets, zero AppCompat/Compose bloat):
- * - Enable & select FastIOS Keyboard + test input box
- * - Gboard-style Theme Picker (iOS Light/Dark, Fast Dark/Light, Colors, Gradients, Custom Photo + Brightness, Key Borders)
- * - Custom Keyboard Height (5 levels, no one-handed mode)
+ * Ultra-lightweight Settings Activity (native Android widgets, zero bloat):
+ * - Enable & select FastIOS Keyboard + live test box
+ * - Gboard-style Theme Picker (iOS Light/Dark, Fast Dark/Light, Solid & Gradient presets, Key Borders)
+ * - Custom Keyboard Height (5 levels, no one-handed mode) & Bottom Clearance slider
  * - Manual Pinned Clipboard entry
  * - Text Shortcuts manager
  * - 1-File JSON Export / Import backup (Storage Access Framework, zero permissions)
@@ -47,7 +43,6 @@ class SettingsActivity : Activity() {
     private fun dp(v: Int): Int = (v * density).toInt()
 
     companion object {
-        private const val REQ_PICK_WALLPAPER = 1001
         private const val REQ_EXPORT_BACKUP = 1002
         private const val REQ_IMPORT_BACKUP = 1003
     }
@@ -57,19 +52,16 @@ class SettingsActivity : Activity() {
         prefs = ThemePrefs(this)
         db = FastKeyboardDb(this)
 
-        val scroll = ScrollView(this).apply {
-            isFillViewport = true
-        }
+        val scroll = ScrollView(this).apply { isFillViewport = true }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(16), dp(16), dp(32))
         }
         scroll.addView(root)
 
-        // Title
         root.addView(makeHeading("FastIOS Keyboard", 22f))
         root.addView(
-            makeSubtext("100% Offline • Layout US Gboard • Tampilan iOS & Fast Theme • No Autocorrect / No Auto-Cap")
+            makeSubtext("100% Offline • Layout US Gboard • Tampilan iOS & Fast Theme • Tahan ⇧ = CAPS LOCK")
         )
 
         // --- SECTION 1: SETUP & TEST ---
@@ -84,9 +76,7 @@ class SettingsActivity : Activity() {
         btnRow.addView(Button(this).apply {
             text = "Aktifkan Keyboard"
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener {
-                startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
-            }
+            setOnClickListener { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
         })
         btnRow.addView(Button(this).apply {
             text = "Pilih Default"
@@ -99,20 +89,19 @@ class SettingsActivity : Activity() {
         root.addView(btnRow)
 
         root.addView(EditText(this).apply {
-            hint = "Ketuk di sini untuk tes keyboard (coba ;salam atau geser spasi)..."
+            hint = "Tes di sini (coba ketik ktwa, lauhf, mau mkn, atau tahan ⇧)..."
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(6) }
         })
 
-        // --- SECTION 2: GBOARD-STYLE THEME PICKER ---
-        root.addView(makeSectionTitle("2. Tema (iOS, Fast Mode & Gaya Gboard)"))
+        // --- SECTION 2: THEME PICKER ---
+        root.addView(makeSectionTitle("2. Tema (iOS, Fast Mode & Warna)"))
         themeStatusText = makeSubtext("Tema aktif: ${prefs.currentTheme().name}")
         root.addView(themeStatusText)
 
         for (preset in ThemePresets.presets) {
-            if (preset.id == ThemePresets.ID_CUSTOM_IMAGE) continue
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -149,39 +138,6 @@ class SettingsActivity : Activity() {
             root.addView(item)
         }
 
-        // Custom Photo from Gallery
-        root.addView(Button(this).apply {
-            text = "Pilih Foto Wallpaper dari Galeri (Gaya Gboard)"
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(10) }
-            setOnClickListener {
-                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "image/*"
-                }
-                startActivityForResult(intent, REQ_PICK_WALLPAPER)
-            }
-        })
-
-        // Brightness slider for custom wallpaper
-        val brightLabel = makeSubtext("Kecerahan Foto Wallpaper: ${prefs.wallpaperBrightness}%")
-        root.addView(brightLabel)
-        root.addView(SeekBar(this).apply {
-            max = 75 // 15..90
-            progress = (prefs.wallpaperBrightness - 15).coerceIn(0, 75)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    val v = p + 15
-                    prefs.wallpaperBrightness = v
-                    brightLabel.text = "Kecerahan Foto Wallpaper: $v%"
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) = Unit
-                override fun onStopTrackingTouch(sb: SeekBar?) = Unit
-            })
-        })
-
         // Key Borders Switch
         val borderRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -189,7 +145,7 @@ class SettingsActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
+            ).apply { topMargin = dp(10) }
         }
         borderRow.addView(TextView(this).apply {
             text = "Key Borders (Batas Tombol)"
@@ -198,14 +154,12 @@ class SettingsActivity : Activity() {
         })
         borderRow.addView(Switch(this).apply {
             isChecked = prefs.keyBorders
-            setOnCheckedChangeListener { _, isChecked ->
-                prefs.keyBorders = isChecked
-            }
+            setOnCheckedChangeListener { _, isChecked -> prefs.keyBorders = isChecked }
         })
         root.addView(borderRow)
 
-        // --- SECTION 3: CUSTOM HEIGHT (NO ONE-HANDED MODE) ---
-        root.addView(makeSectionTitle("3. Tinggi Keyboard"))
+        // --- SECTION 3: HEIGHT & BOTTOM CLEARANCE ---
+        root.addView(makeSectionTitle("3. Tinggi & Jarak Bawah Keyboard"))
         val heightNames = arrayOf("Sangat Pendek", "Pendek", "Normal", "Tinggi", "Sangat Tinggi")
         val heightLabel = makeSubtext("Tinggi saat ini: ${heightNames[prefs.heightLevel - 1]}")
         root.addView(heightLabel)
@@ -354,39 +308,8 @@ class SettingsActivity : Activity() {
         val uri: Uri = data.data ?: return
 
         when (requestCode) {
-            REQ_PICK_WALLPAPER -> saveResizedWallpaper(uri)
             REQ_EXPORT_BACKUP -> exportBackup(uri)
             REQ_IMPORT_BACKUP -> importBackup(uri)
-        }
-    }
-
-    private fun saveResizedWallpaper(uri: Uri) {
-        try {
-            // Decode downscaled so wallpaper never consumes large RAM
-            val input = contentResolver.openInputStream(uri) ?: return
-            val raw = BitmapFactory.decodeStream(input)
-            input.close()
-            if (raw == null) return
-
-            val maxDim = 1080
-            val scale = minOf(1f, maxDim.toFloat() / maxOf(raw.width, raw.height))
-            val scaled = if (scale < 1f) {
-                Bitmap.createScaledBitmap(raw, (raw.width * scale).toInt(), (raw.height * scale).toInt(), true)
-            } else raw
-
-            val outFile = File(filesDir, "custom_wallpaper.jpg")
-            FileOutputStream(outFile).use { fos ->
-                scaled.compress(Bitmap.CompressFormat.JPEG, 85, fos)
-            }
-            if (scaled !== raw) scaled.recycle()
-            raw.recycle()
-
-            prefs.wallpaperPath = outFile.absolutePath
-            prefs.themeId = ThemePresets.ID_CUSTOM_IMAGE
-            themeStatusText.text = "Tema aktif: Custom Photo (Gallery)"
-            Toast.makeText(this, "Foto wallpaper diterapkan!", Toast.LENGTH_SHORT).show()
-        } catch (e: Throwable) {
-            Toast.makeText(this, "Gagal memuat foto: ${e.message}", Toast.LENGTH_SHORT).show()
         }
     }
 

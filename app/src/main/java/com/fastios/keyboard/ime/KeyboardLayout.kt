@@ -12,6 +12,12 @@ enum class KeyType {
     ENTER
 }
 
+enum class ShiftState {
+    OFF,
+    SHIFTED,
+    CAPS_LOCK
+}
+
 data class KeySpec(
     val label: String,
     val output: String = label,
@@ -26,7 +32,7 @@ enum class LayoutMode {
 }
 
 /**
- * Exact Gboard US Keyboard Layout:
+ * Exact 10.0-unit Gboard US Keyboard Layout:
  * Row 1: q w e r t y u i o p
  * Row 2: a s d f g h j k l (centered)
  * Row 3: Shift z x c v b n m Backspace
@@ -34,14 +40,20 @@ enum class LayoutMode {
  */
 object GboardUsLayout {
 
-    fun rows(mode: LayoutMode, shifted: Boolean): List<List<KeySpec>> = when (mode) {
+    fun rows(mode: LayoutMode, shiftState: ShiftState): List<List<KeySpec>> = when (mode) {
         LayoutMode.ALPHA -> {
-            fun k(c: String) = KeySpec(if (shifted) c.uppercase() else c, if (shifted) c.uppercase() else c)
+            val upper = shiftState != ShiftState.OFF
+            val shiftLabel = when (shiftState) {
+                ShiftState.OFF -> "⇧"
+                ShiftState.SHIFTED -> "⬆"
+                ShiftState.CAPS_LOCK -> "⇪"
+            }
+            fun k(c: String) = KeySpec(if (upper) c.uppercase() else c, if (upper) c.uppercase() else c)
             listOf(
                 listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p").map(::k),
                 listOf("a", "s", "d", "f", "g", "h", "j", "k", "l").map(::k),
                 buildList {
-                    add(KeySpec(if (shifted) "⬆" else "⇧", "", KeyType.SHIFT, 1.5f))
+                    add(KeySpec(shiftLabel, "", KeyType.SHIFT, 1.5f))
                     listOf("z", "x", "c", "v", "b", "n", "m").forEach { add(k(it)) }
                     add(KeySpec("⌫", "", KeyType.BACKSPACE, 1.5f))
                 },

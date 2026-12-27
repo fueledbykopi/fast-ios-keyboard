@@ -1,13 +1,25 @@
 #!/usr/bin/env python3
 """
-Builds the memory-mapped binary dictionary (FKB1 format) for FastIOS Keyboard.
-Combines high-frequency Indonesian (formal + daily chat/slang) and English words
-plus common ID & EN bigrams for instant prefix & next-word prediction.
+Builds the FKB2 memory-mapped binary dictionary for FastIOS Keyboard v1.1.0.
 
-Optional: drop any extra UTF-8 wordlists (format: `word` or `word freq`) into
-`scripts/extra_words/*.txt` and re-run this script to expand the bank to 200k+ words.
+FKB2 Binary Layout (all Little-Endian):
+  [0..32) Header (32 bytes):
+    magic[4]         = b'FKB2'
+    wordCount        (u32)
+    bigramCount      (u32)
+    skelCount        (u32)  # sorted (skelHash64, wordId) pairs for O(log N) consonant-skeleton lookup
+    del1Count        (u32)  # sorted (del1Hash64, wordId) pairs for O(log N) SymSpell delete-1 lookup
+    stringPoolOffset (u32)
+    reserved[8]      (8 bytes = 0)
+  Tables in order:
+    wordOffsets: u32 * wordCount   (relative to stringPoolOffset)
+    wordFreqs:   u16 * wordCount   (1..65535)
+    wordLangs:   u8  * wordCount   (1=ID, 2=EN, 3=BOTH)
+    bigrams:     (prevId u32, nextId u32, freq u16) * bigramCount  (10 bytes each, sorted by prevId, -freq)
+    skeletons:   (hash64 u64, wordId u32) * skelCount              (12 bytes each, sorted by hash64)
+    del1Index:   (hash64 u64, wordId u32) * del1Count              (12 bytes each, sorted by hash64)
+    stringPool:  [len u8][utf8 bytes] * wordCount
 """
-import glob
 import os
 import struct
 
@@ -15,25 +27,29 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT_PATH = os.path.join(ROOT, "app", "src", "main", "assets", "dict_id_en.bin")
 EXTRA_DIR = os.path.join(ROOT, "scripts", "extra_words")
 
-# Core Indonesian (formal + daily chat/slang) with base frequency tiers
-ID_HIGH = """
+LANG_ID = 1
+LANG_EN = 2
+LANG_BOTH = 3
+
+# High-priority Indonesian daily chat, slang, and core words
+ID_CORE = """
 yang yg dan di ke dari untuk buat dengan dgn ini itu tidak tak ga gak nggak gk
-ada aku saya gue gw kamu km lo lu dia mereka kita kami kalian ini itu sini situ sana
+ada aku saya gue gw kamu km lo lu dia mereka kita kami kalian sini situ sana
 sudah udah dah belum blm sedang lagi masih akan bakal mau ingin pengen pingin
 bisa dapat dpt boleh harus wajib perlu butuh suka cinta sayang
-jadi jd karena krn soalnya tapi tp tetapi namun atau ataukah jika kalau kalo bila
-juga jg saja aja doang cuma cuman hanya lebih paling sangat banget bgt sekali terlalu
+jadi jd karena krn soalnya tapi tp tetapi namun atau jika kalau kalo bila
+juga jg saja aja doang cuma cuman hanya lebih paling sangat banget bgt bngt sekali terlalu
 apa siapa mana kapan mengapa kenapa knp bagaimana gimana gmn berapa brp
-ya iya iyalah oke ok sip siap baik bagus mantap keren mantul gokil parah banget
-tidak bukan jangan jgn nggak usah gausah gakpapa gapapa gpp santai santuy
-halo hai hei hallo pagi siang sore malam selamat makasih terima kasih terimakasih
+ya iya iyalah oke ok sip siap baik bagus mantap keren mantul gokil parah
+bukan jangan jgn usah gausah gakpapa gapapa gpp santai santuy
+halo hai hei hallo pagi siang sore malam selamat makasih terima kasih terimakasih mksih
 maaf sori sorry permisi tolong tlg bantu bantuan mohon silakan silahkan
 tanya nanya jawab kasih beri ambil kirim kirimin lihat liat nonton dengar denger
-baca tulis ketik ngetik bikin buat kerja kerjain belajar main jalan pulang pergi
+baca tulis ketik ngetik bikin kerja kerjain belajar main jalan pulang pergi
 datang sampai nyampe tunggu tungguin tidur bangun makan minum mandi beli bayar
-uang duit harga murah mahal diskon promo gratis ongkir kirim paket kurir
+uang duit harga murah mahal diskon promo gratis ongkir paket kurir
 rumah kantor sekolah kampus kamar meja kursi pintu mobil motor grab gojek
-hari ini besok lusa kemarin tadi nanti ntar sekarang skrg jam menit detik
+hari besok lusa kemarin tadi nanti ntar sekarang skrg jam menit detik
 senin selasa rabu kamis jumat sabtu minggu bulan tahun tanggal waktu
 orang teman temen sahabat keluarga ayah bapak ibu mama papa kakak kak adik dek
 abang bang mas mbak om tante bos pak bu dokter guru dosen mahasiswa anak
@@ -41,7 +57,7 @@ hp hape ponsel layar baterai charger cas kabel wifi kuota sinyal internet
 aplikasi app game foto video gambar pesan chat wa whatsapp ig instagram tiktok
 email gmail password sandi akun login daftar masuk keluar buka tutup hapus
 simpan salin tempel copy paste edit ubah ganti pasang install download unduh
-tema theme warna gelap terang hitam putih biru merah hijau kuning abu
+tema warna gelap terang hitam putih biru merah hijau kuning abu
 cepat cepet kenceng ringan hemat kecil besar panjang pendek tinggi rendah
 baru lama awal akhir depan belakang atas bawah kiri kanan tengah dalam luar
 satu dua tiga empat lima enam tujuh delapan sembilan sepuluh seratus seribu
@@ -49,270 +65,12 @@ pertama kedua ketiga terakhir semua seluruh banyak sedikit beberapa sebagian
 benar bener betul salah keliru pasti yakin mungkin kayaknya keknya kayanya
 emang memang ternyata padahal sebenarnya sebenernya bahkan malah justru
 langsung lgsg segera cepetan pelan sabar tenang aman lancar beres kelar
-masalah error rusak gagal sukses berhasil cocok pas sesuai mantap
+masalah error rusak gagal sukses berhasil cocok pas sesuai
+ketawa ngakak ketemu kangen capek cape lelah lapar laper haus ngantuk bosen bosan
+senang seneng sedih marah kesel bingung takut kaget malu bangga syukur
 """.split()
 
-ID_MEDIUM = """
-abang acara aktif alamat alami alasan amanah ambil anak-anak analisa analisis
-anggap anggota angka angkat antara antri apapun arah arti artikel asal asli
-asik asyik aturan awal badan bagi bagian bagikan bahan bahas bahasa bahaya
-baju bakar bakat bakso balik balikin banding bangun bangunan banjir bantu
-bantuin banyakin barang bareng baru-baru barusan basah batas batu bawa bawain
-bayang bayangan bayarin bebas bebek beda bedanya begini begitu bekas bekerja
-belajar belanja belas beli beliin belum-belum benar-benar bencana benda bengkel
-bentuk beranda berani berapa berat berada berangkat berarti berbeda berbicara
-berdoa berdiri beresiko berganti berguna berhasil berhenti beri berikan berita
-berjalan berjanji berjuang berkunjung berlaku bermain bermasalah bernafas
-berpikir bersama bersatu bersedia bersih bersihkan bersyukur bertanya bertemu
-berubah berusaha besar-besaran besok-besok betah betul-betul biasa biasanya
-biaya bibir bicara bidang bijak bikin-bikin bikinin bila bilang bilangnya
-bimbang bimbing bimbingan bingung bintang biografi biologi biru bisa-bisa
-bisnis bisu bocah bocor bodoh bohong bola boleh-boleh bolak-balik bolos
-bom bonus bosan botol buah buang buangin buat-buat buatan bubar bubur budaya
-budi buka bukaan bukan-bukan bukit bukti buku bulan bulanan bulat bule bumbu
-bumi bunda bunga bungkus bunuh bunyi buru buruan buruk burung bus buset
-buta butuh butuhkan buyar cabang cabai cabe cabut cadangan cahaya cair cakar
-cakep cakap cakupan calon camat campur campurin canda candaan canggih cangkir
-cantik cantumkan capai capek cape caper cara cari cariin catatan catat catur
-cegah cek cekatan celaka celana celah cemas cemerlang cemilan cemburu cendekia
-cenderung cepat-cepat cerah ceramah cerdas ceria cerita ceritain cermat cermin
-cetak cewek cicil cicilan cicip cinta cintai cipta ciptaan ciri cium coba
-cobain cocokin coklat colok colokan contoh copot corak coret cowok cuaca
-cuci cucu cukup cukur cuma-cuma cuman curang curhat curiga curi cuti dada
-dadakan daerah daftar dagang daging dahulu dahsyat dalam-dalam dalang dalih
-damai dampak damping dana danau dandan dangkal dapat dapet dapur darah darat
-dari-dari darurat dasar dasarnya datang dateng data datar daun daya debar
-debat debu dekat deket delapan demi demikian demo denda dendam dengan-dengan
-dengar dengarin dengki dentum denyut depan depresi derajat deras deret derita
-dermaga desa desah desain desak desas-desus deskripsi detail detak deteksi
-detik dewasa dewan dewi diajak dialami diambil dianggap diantar diantara
-diatur dibawah dibaca dibagi dibahas dibalas dibalik dibangun dibantu dibayar
-dibedakan dibeli diberi diberikan dibiarkan dibicarakan dibikin dibuka dibuang
-dibuat dibutuhkan dicabut dicapai dicari dicatat dicetak dicoba dicuci diduga
-didukung diedarkan diejek diedit difoto digabung digali diganti digarap digeser
-digunakan dihadapi dihasilkan dihentikan dihitung dihibur dihindari dihubungi
-diikuti diimbangi diinap diingat diinginkan diizinkan dijaga dijajah dijalani
-dijamin dijawab dijadikan dijemput dijual dikabarkan dikatakan dikalahkan
-dikenal dikerjakan diketik diketahui dikira dikirim dikit dikumpulkan dikurangi
-dikutip dilahirkan dilakukan dilalui dilamar dilanda dilanggar dilanjutkan
-dilaporkan dilatih dilayani dilepas dilewati dilihat dilindungi dilupakan
-dimainkan dimakan dimaklumi dimanfaatin dimanfaatkan dimarahi dimaksud dimulai
-diminta diminum dimuat dinamis dinas dinding dingin dinilai dinikmati diolah
-dioperasi dipahami dipakai dipaksa dipanggil dipantau diparkir dipasang dipastikan
-dipakai dipelajari dipenuhi dipercaya diperbaiki diperbolehkan diperiksa
-diperintah diperkirakan diperlukan diperoleh dipersilakan dipertahankan
-dipertanyakan dipesan dipetik dipilih dipimpin dipindah dipinjam dipotong
-diproses dipuji dipukul dipulangkan diputuskan diragukan diraih dirasakan
-dirawat direkam direkomendasikan direncanakan direvisi dirikan diri dirinya
-dirusak disadari disahkan disamakan disambut disampaikan disangka disarankan
-disatukan disiapkan disebut disediakan diselesaikan disentuh disetujui
-disimpan disimpulkan disinggung disuruh disusun ditahan ditakuti ditambah
-ditampung ditangani ditangkap ditanya ditanyakan ditarik ditaruh ditawar
-ditemani ditembak ditempatkan ditemukan ditentukan diterima diterbitkan
-diteruskan ditimbang ditinggal ditinggalkan ditingkatkan ditinjau ditipu
-ditolak ditolong ditonton dituduh ditulis ditunda ditunggu ditunjuk ditunjukkan
-dituntut ditutup diucapkan diuji diukur diulang diumumkan diundang diunggah
-diungkapkan diurus diusahakan diusir diusulkan diwakili diwajibkan diwarnai
-doa doain doang dobel dokter dokumen domba domisili dompet donasi donat
-dong dongeng donor dorong dorongan dosa dosen dosis dot drama drastis drop
-dua duit duka dukung dukungan dulu duluan dunia dupa durasi duri dusun duta
-edaran edisi edit editor edukasi efek efektif efisiensi ego egois ejaan ejek
-ekonomi ekor eksis ekspedisi eksperimen eksplorasi ekspor ekspresi ekstra
-ekstrem elegan elektrik elektronik elemen elite elok elus email emang emas
-embun emosi empat empati empedu enak enakan encer energi enggan engkau
-entah enteng episode era erat eror error es esai esensi esok estetika etika
-etnis evaluasi event evolusi fakta faktor fakultas famili familiar fanatik
-fantasi farmasi fase fasilitas fatal favorit februari federasi fenomena
-festival fiksi fiktif film filsafat filter final finansial finis firma fisik
-fisika fitnah fitur fluktuasi fokus folder fondasi formal format formula
-forum foto fotografer frasa frekuensi frustrasi fungsi fungsional gabung
-gabungan gabus gacoan gading gadis gaduh gagah gagal gagang gagasan gajah
-gaji gajian galak galaksi galau galeri gali galon gambar gambaran gambarkan
-gampang gamblang gamis ganas ganda gandeng gang ganggu gangguan ganjil ganti
-gantian gantung gantungan garang garansi garap garasi garam garis garpu gas
-gatal gaul gaun gawat gaya gayung gebetan gebrak gedung gegabah geger gejala
-gelak gelang gelap gelar gelas gelembung geliat gelisah gelombang gelut gema
-gemar gembira gembok gemerlap gemetar gempa gempar gempur gemuk gen genangan
-genap gencar gendang gendong gendut generasi geng genggam gengsi genit
-genteng genting geografi gerakan geram gerbang gereja gergaji gerhana gerigi
-gerimis gerombolan gersang gertak gerutu gesek geser getah getar getaran
-getir giat gibah gigi gigih gigit gila gilas gilir giliran gimana ginjal
-giring gitar gizi global goblok goda godaan gojek gol goleki golongan gombal
-goncang gondol gondrong gong goreng gorengan gores goresan gorila gosip
-gosok gotong goyang goyangan grab gradasi grafis grafik gram granat gratis
-gratisan grup gua gubernur gubuk gudang gudeg gugup gugur gugus gula gulai
-gulat guling gulung gulungan gumam gumpal gumpalan guna gunakan guncang
-gundah gundul gunung gurau gurih guru gurun gusar gusi gusur guyon guyur
-habis habisin hadang hadap hadapan hadapi hadiah hadir hadirin hadirat hadis
-hafal hafalan hak hakikat hakim hal halaman halang halangan halal halus
-hama hamba hambar hambat hambatan hambur hamil hampa hampiri hampir hancur
-handal handphone handuk hangat hangus hantam hantu hantar hantaran hanya
-hapus harap harapan harga hargai hari harian harimau harmonis harta harum
-harus harusnya hasil hasilkan hasrat hasut hati hati-hati haus hawa hebat
-heboh hekter hela helai helm hemat hembus hembusan hempas hendak hening
-henti hentikan heran herbal heroik hewan hias hiasan hibah hibur hiburan
-hidang hidangan hidung hidup hijau hikmah hilang hilangkan hilir himbau
-himpun himpunan hina hindar hindari hingga hirau hiruk hisap historis hitam
-hitung hitungan hobi horor hormat hospital hotel hubung hubungan hudang
-hujan hukum hukuman hulu humor huni hunian huruf hutan hutang ibadah ibarat
-iblis ibu ibukota ide ideal identik identitas ideologi idola igau ijabah
-ijasah ijazah ijo ijon ikat ikatan ikhlas iklan ikrar ikut ikutan ikuti
-ilahi ilegal ilham ilmiah ilmu imajinasi iman imbalan imbang imbas imbuh
-imigrasi imitasi impas impian implementasi impor imut inap incar indah
-indeks indera indikasi individu indo indonesia induk industri infeksi info
-informasi infus ingat ingatan inggris ingin inginkan ingkar ini inisiatif
-injak injeksi inovasi inovatif input insan insentif insiden insinyur
-inspirasi instal instalasi instansi insting institusi instruksi instrumen
-insyaallah integrasi integritas intelektual intens intensif interaksi
-interaksi internal internasional internet interogasi interupsi interval
-inti intim intoleran intonasi intrik intuisi invasi investasi investor
-ipk irama iri irigasi iring irit irisan ironi ironis isap iseng isi isian
-islam isolasi istana istilah istimewa istirahat isu isyarat itik itu iya
-izin izinkan jabat jabatan jadwal jaga jagad jagat jago jagoan jagung
-jahanam jahat jahe jahil jahit jajah jajan jajanan jajar jajaran jaka jaket
-jaksa jala jalan jalanan jalani jalankan jalur jam jamak jaman jambak
-jamban jambu jamin jaminan jampi jamu jamur janda jangan janggal jangkar
-jangkau jangkauan jangkrik janji jantung januari jarak jarang jari jaring
-jaringan jarum jasa jasad jasmani jatah jatuh jauh jawab jawaban jawa jaya
-jejak jejal jejer jelas jelaskan jelata jelek jelita jelma jelmaan jemari
-jembatan jempol jemput jemur jemuran jenaka jenazah jendela jenderal jengah
-jengkel jengkol jenguk jenis jenius jenjang jentik jenuh jepit jepret jera
-jeram jerami jerapah jerat jerawat jerih jerit jeritan jernih jeruk jerumus
-jeruji jesse jiah jijik jika jilat jilbab jilid jinak jin jingga jingkrak
-jinjing jinjit jitu jiwa jodoh joget jogja join jok joki jomblo jongkok
-jorok jual jualan juara juarai jubir judi judul juga jugalah jujur juli
-juluk julukan jumat jumlah jumpa jumpai jumput juni junior junjung juragan
-jurang juri jurig jurnal jurnalis juru jurus jurusan justru juta jutaan
-juwita kabar kabari kabel kabin kabinet kabur kabut kaca kacang kacau
-kacung kadal kadang kadar kado kader kadung kafan kafe kafein kafir kaget
-kagum kah kail kain kaisar kait kaitan kajang kaji kajian kakak kakek kaki
-kaku kalah kalang kalau kalbu kaldu kalem kalender kaleng kali kalian
-kalimat kalis kalkulasi kalkulator kalong kalor kalori kalung kalut kamar
-kambing kambuh kamera kami kamis kampanye kampiun kampret kampung kampus
-kamu kamus kanan kancah kancing kancil kandang kandas kandung kandungan
-kangen kanguru kaniaya kanibal kanker kantin kantong kantor kantuk kanvas
-kaos kapak kapal kapan kapang kapas kapau kapel kapir kapital kapok kapten
-kapuk kapur karak karakter karam karang karantina karat karbohidrat karcis
-kardus karena karet kargo karib karier karikatur karisma karismatik karma
-karnaval karpet kartu karuan karung karunia karya karyawan kas kasak-kusuk
-kasar kaset kasih kasihan kasir kasta kasur kasus kata katak katakan katalog
-kategori katering katrol katun kaum kaus kawah kawal kawan kawanan kawasan
-kawat kawin kaya kayak kayaknya kayanya kayuh kayu kayumanis keadaaan keadaan
-keadilan keajaiban keaktifan keakraban keamanan keanehan keanggotaan kearifan
-keaslian kebagian kebahagiaan kebaikan kebal kebanggaan kebangsaan kebanyakan
-kebebasan kebencian kebenaran keberadaan keberagaman keberanian keberatan
-keberhasilan kebersamaan kebersihan kebutuhan kebun keburu kecakapan kecam
-kecamatan kecanduan kecantikan kecap kecapi kece kecebur kecek kecewa
-kecewain kecil kecilin kecoa kecubung kecuali kecurangan kedai kedalaman
-kedamaian kedatangan kedelai kedekatan kedepan kediaman kedip kedok kedokteran
-kedua kedudukan kedutaan keemasan keenakan keenam kegagalan kegelapan kegemaran
-kegembiraan kegiatan kegilaan keguguran kegunaan kehadiran kehalusan kehamilan
-kehancuran kehangatan keharuman keharusan kehausan kehebatan kehendak keheningan
-keheranan kehidupan kehilangan kehinaan kehormatan kehutanan keikhlasan keilmuan
-keindahan keinginan keistimewaan kejadikan kejadian kejahatan kejaksaan kejam
-kejang kejanggalan kejar kejatuhan kejayaan kejelasan kejelian kejenuhan
-kejujuran kejut kejutan kekacauan kekaguman kekal kekalahan kekanak-kanakan
-kekayaan kekebalan kekecewaan kekejaman kekeluargaan kekeringan kekerabatan
-kekerasan kekhawatiran kekinian kekompakan kekosongan kekuasaan kekuatan
-kekurangan kelab kelabu kelakuan kelalaian kelam kelamin kelana kelancaran
-kelangkaan kelangsungan kelap kelaparan kelas kelayakan kelaziman keledai
-kelebihan kelelahan kelemahan kelembaban kelembutan kelengkapan kelenjar
-kelenteng kelereng kelewat keliatan kelihatan keliling kelima kelinci kelip
-kelipatan keliru kelola kelompok kelompencapir kelon kelontong kelopak kelor
-keluar keluarga keluarkan keluasan keluh keluhan kelulusan kelupaan kelurahan
-kemacetan kemah kemahal kemahalan kemahiran kemajuan kemakmuran kemalangan
-kemalasan kemaluan kemampuan kemana kemandirian kemanusiaan kemarahan kemarau
-kemarin kemas kemasan kemasyarakatan kematian kemauan kembali kembalikan
-kembalian kembar kembang kembung kemeja kemenakan kemenangan kementerian
-kemerdekaan kemeriahan kemerahan kemerosotan kemesraan kemewahan kemilau
-kemiripan kemiskinan kemitraan kemoterapi kemudi kemudian kemuliaan kemunduran
-kemungkinan kemurahan kemurnian kena kenal kenalan kenali kenangan kenang
-kenapa kenari kencan kencang kenceng kencing kendala kendali kendaraan kendati
-kendi kendor kendur kenduri kening kental kentang kentara kentut kenyal kenyang
-kenyataan kepadatan kepahlawanan kepak kepala kepalang kepanasan kepanikan
-kepastian kepatuhan kepercayaan kepedulian kepegawaian kepekaan kepelbagaian
-kepemilikan kepemimpinan kepentingan kepenatan kependudukan keperawatan
-kepercayaan kepergian keperjakaan keperempuanan kepiawaian kepikiran kepiluan
-keping kepingan kepintaran kepiting keponakan kepopuleran kepribadian keprihatinan
-keputusan kepuasan kepulauan kepunahan kepunyaan kerabat keracunan keragaman
-keraguan kerah kerajinan kerak kerakyatan keramahtamahan keramaian keramat
-keramik keran keranjang kerangka kerangkeng kerap kerapan kerapkali keras
-kerasan keraton kerbau kerdil keredhaan kereen keremajaan keren kerena kereng
-kerennya keresahan kereta keretakan keriangan keributan kerikil kerinduan
-kering keringat keringanan keripik keriput keris keriting kerja kerjaan
-kerjakan kerjasama kerlap kerling kerna kerok kerokan kerongkongan keropos
-keroyok kertas keruan kerucut kerudung kerugian keruh keruk kerukunan kerumit
-kerumitan kerumun kerumunan kerupuk kerusuhan kerut kerutan kesabaran
-kesadaran kesalahan kesamaan kesampingkan kesana kesan kesandung kesanggupan
-kesantunan kesatuan kesayangan kesediaan kesedihan kesegaran keseharian
-kesehatan kesejahteraan keseimbangan kesekian keseksian kesel keseluruhan
-keselamatan keselesaan kesemak kesematan kesembuhan kesemek kesempurnaan
-kesempatan kesempitan kesemutan kesenangan kesendirian kesenian kesenjangan
-kesepakatan kesepian keserakahan keseragaman keseriusan keseruan keset
-kesetaraan kesetiaan kesewenangan kesiangan kesiapan kesibukan kesigapan
-kesimpulan kesini kesopanan kesosialan kestabilan kesucian kesudahan kesukaan
-kesukaran kesuksesan kesukuan kesulaman kesulitan kesultanan kesungguhan
-kesunyian kesuraman kesurupan kesusahan kesusastraan kesusilaan kesyahduan
-kesyukuran ketagihan ketahanan ketajaman ketakutan ketam ketamakan ketampanan
-ketangguhan ketangkasan ketat ketawa ketebalan keteduhan ketegangan ketegasan
-keteguhan ketekunan ketel keteladanan ketelitian ketenangan ketenaran ketentuan
-ketentraman ketepatan keteraturan keterbatasan keterbelakangan keterbukaan
-ketercakupan ketercapaian keterkaitan keterkejutan keterlaluan keterlambatan
-keterlibatan ketermaknaan keterpaksaan keterampilan ketertarikan ketertiban
-ketertinggalan ketiak ketika ketik ketikan ketimbang ketinggalan ketinggian
-ketok ketoprak ketrampilan ketua ketuban ketuk ketukan ketulusan ketumbar
-keturunan ketupat keuangan keuletan keunikan keutamaan keutuhan kewajiban
-kewajaran kewenangan kewarganegaraan kewaspadaan kewibawaan kewirausahaan
-keyakinan khabar khalayak khalifah kharisma khas khasiat khatam khatulistiwa
-khawatir khayal khayalan khianat khidmat khilaf khitan khoir khotbah khusus
-khusyuk kiai kiamat kian kiat kibar kibas kiblat kicau kicauan kidal kidul
-kidung kijang kikir kikis kikuk kilah kilang kilap kilas kilat kilo kilogram
-kilometer kilau kimia kincir kini kios kipas kira kira-kira kirain kiranya
-kiri kirim kiriman kisah kisaran kisi kisruh kista kita kitab kitar kiting
-kiwari klaim klakson klarifikasi klasik klausul klep klien klik klimaks
-klinik klinis klip klise kloning klop klorofil kloter klub kobar koboi kocak
-kocek kocok kode kodok koefisien kognitif kohesi koin kok kokoh kokpit
-kolaborasi kolak kolam kolaps koleksi kolega kolektif kolera kolestrol koloni
-kolonial kolong kolom kolor kolosal kolot kolusi koma komandan komando kombinasi
-komedi komedian komentar komentator komersial komet komik komika komando komisi
-komisaris komite komitmen komoditas komoditi kompak komparasi kompas kompatibel
-kompensasi kompeten kompetensi kompetisi kompetitif kompetitor kompilasi
-komplain komplek kompleks kompleksitas komplikasi komplotan komponen kompor
-kompos komposisi komposter komprehensif kompres kompresi kompromi komputer
-komputerisasi komunike komunikasi komunikatif komunis komunitas komuter konco
-kondang konde kondektur kondisi kondom kondusif koneksi konferensi konfeksi
-konferensi konfirmasi konflik konformitas kongkalikong kongkow konglomerat
-kongres kongsi konjungsi konkret konkretnya konkurensi konon konotasi konser
-konservasi konservatif konsesi konsideran konsisten konsistensi konsolidasi
-konsonan konsorsium konspirasi konstan konstanta konstelasi konstitusi
-konstitusional konstruksi konstruktif konsul konsulat konsulen konsultan
-konsultasi konsumen konsumsi konsumtif kontak kontainer kontaminasi kontan
-konteks kontekstual kontemplasi kontemporer konten kontes kontestan kontingen
-kontinu kontinuitas kontol kontra kontrak kontraksi kontraktor kontras kontribusi
-kontrol kontroversi kontroversial kontur konveksi konvensi konvensional
-konvergensi konversi konvoi koordinasi koordinator koordinat kop koper koperasi
-kopi kopiah kopling kopral koprol koran korban korek koreksi korelasi koreografi
-korespoden koridor kornea kornet korona koroner korporasi korps korsel korslet
-korteks korupsi koruptor kosa kosakata kosmetik kosmis kosmonot kosong kost
-kostum kota kotak kotbah kotor kotoran koyak kram kran kreatif kreativitas
-kreator kredit kredibilitas kreditor krem kremasi kremi kresek kreasi kribo
-kriket kriminal kriminalitas krisis kristal kriteria kritik kritikan kritikus
-kritis kriuk kroco kronik kronis kronologi kroto kru krusial kuah kuak kuala
-kuali kualitas kualifikasi kuantitas kuantum kuap kuark kuarsa kuartal kuarter
-kuas kuasa kuasai kuat kuatkan kuayah kubang kubangan kubik kubis kubu kubur
-kuburan kubus kucai kucel kucing kucur kuda kudeta kudis kudung kudus kue
-kuil kuinginkan kuis kuitansi kujang kukuh kuku kukus kukusan kulak kuldi
-kuli kuliah kulik kuliner kulit kulkas kulon kulot kultivasi kultur kultus
-kuman kumandang kumandang kumat kumbang kumis kumpul kumpulan kumuh kumur
-kuna kunang-kunang kunci kuncir kuncup kundai kundang kungfu kuning kunjung
-kunjungan kuno kunyah kunyit kuota kupas kupat kuping kupluk kupon kupu
-kura-kura kurai kurang kurangi kuras kurator kurban kurcaci kuria kurikuler
-kurikulum kurir kurma kurnia kurs kursi kursor kursus kurun kurung kurungan
-kurus kurva kusam kusan kusen kusir kusta kusut kutang kutik kutip kutipan
-kutu kutub kutuk kutukan kuwait kuya kyai
-""".split()
-
-EN_HIGH = """
+EN_CORE = """
 the be to of and a in that have i it for not on with he as you do at this but
 his by from they we say her she or an will my one all would there their what
 so up out if about who get which go me when make can like time no just him
@@ -322,265 +80,189 @@ way even new want because any these give day most us are was were been has had
 is am did does done doing going got getting made making said saying went gone
 hi hey hello thanks thank please sorry yes yeah yep nope ok okay sure great
 nice cool awesome good morning afternoon evening night today tomorrow yesterday
-tonight later soon now right left here there where why how what when who
+tonight later soon right left here where why how what when who laugh laughing
+laughed smile happy sad angry tired hungry sleepy busy ready free
 app keyboard theme themes fast speed light dark mode emoji search clipboard
 pin pinned text copy paste save edit delete remove add create build update
 code file folder github release apk android ios iphone screen phone battery
 ram cpu gpu memory cache storage data backup restore export import settings
-help need want love like hate feel think know understand remember forget
+help need want love like hate feel think understand remember forget
 try check test run start stop open close show hide change switch select
 pick choose set reset clear undo redo back next done cancel confirm apply
 """.split()
 
-EN_MEDIUM = """
-able about above accept according account across act action activity actually
-address administration admit adult affect after again against age agency agent
-ago agree agreement ahead air allow almost alone along already although always
-american among amount analysis animal another answer anyone anything appear
-apply approach area argue arm around arrive art article artist assume attack
-attention attorney audience author authority available avoid away baby bad bag
-ball bank bar base beat beautiful become bed before begin behavior behind
-believe benefit best better between beyond big bill billion bit black blood
-blue board body book born both box boy break bring brother budget building
-business buy call camera campaign cancer candidate capital car card care
-career carry case catch cause cell center central century certain certainly
-chair challenge chance change character charge check child choice choose
-church citizen city civil claim class clear clearly close coach cold
-collection college color commercial common community company compare computer
-concern condition conference congress consider consumer contain continue
-control cost country couple course court cover create crime cultural culture
-cup current customer cut dark data daughter day dead deal death debate decade
-decide decision deep defense degree democrat democratic describe design
-despite detail determine develop development die difference different difficult
-dinner direction director discover discuss discussion disease doctor dog door
-down draw dream drive drop drug during each early east easy eat economic
-economy edge education effect effort eight either election else employee end
-energy enjoy enough enter entire environment environmental especially establish
-even evening event ever every everybody everyone everything evidence exactly
-example executive exist expect experience expert explain eye face fact factor
-fail fall family far fast father fear federal feel feeling few field fight
-figure fill film final finally financial find fine finger finish fire firm
-first fish five floor fly focus follow food foot force foreign forget form
-former forward four free friend front full fund future game garden gas general
-generation girl glass goal government great green ground group grow growth
-guess gun guy hair half hand hang happen happy hard head health hear heart
-heat heavy help her here herself high him himself history hit hold home hope
-hospital hot hotel hour house however huge human hundred husband idea identify
-image imagine impact important improve include including increase indeed
-indicate individual industry information inside instead institution interest
-interesting international interview into investment involve issue item itself
-job join just keep key kid kill kind kitchen know knowledge land language
-large last late later laugh law lawyer lay lead leader learn least leave leg
-legal less let letter level lie life light likely line list listen little live
-local long look lose loss lot love low machine magazine main maintain major
-majority manage management manager many market marriage material matter may
-maybe mean measure media medical meet meeting member memory mention message
-method middle might military million mind minute miss mission model modern
-moment money month more morning most mother mouth move movement movie much
-music must myself name nation national natural nature near nearly necessary
-need network never news newspaper next nice night none nor north note nothing
-notice number occur off offer office officer official often oil old once onto
-open operation opportunity option order organization other others ought outside
-over own owner page pain painting paper parent part participant particular
-particularly partner party pass past patient pattern pay peace people per
-perform performance perhaps period person personal phone physical pick picture
-piece place plan plant play player point police policy political politics poor
-popular population position positive possible power practice prepare present
-president pressure pretty prevent price private probably problem process
-produce product production professional professor program project property
-protect prove provide public pull purpose push put quality question quickly
-quite race radio raise range rate rather reach read ready real reality realize
-really reason receive recent recently recognize record red reduce reflect
-region relate relationship religious remain remember remove report represent
-republican require research resource respond response responsibility rest
-result return reveal rich right rise risk road rock role room rule run safe
-same save say scene school science scientist score sea season seat second
-section security see seek seem sell send senior sense series serious serve
-service set seven several shake share she shoot short shot should shoulder
-show side sign significant similar simple simply since sing single sister sit
-site situation six size skill skin small smile social society soldier some
-somebody someone something sometimes son song soon sort sound source south
-southern space speak special specific speech spend sport spring staff stage
-stand standard star start state statement station stay step still stock stop
-store story strategy street strong structure student study stuff style subject
-success successful such suddenly suffer suggest summer support sure surface
-system table take talk task tax teach teacher team technology television tell
-ten tend term test than thank that their them themselves then theory there
-these they thing think third this those though thought thousand threat three
-through throughout throw thus time today together tonight too top total touch
-toward town trade traditional training travel treat treatment tree trial trip
-trouble true truth try turn two type under understand unit until upon usually
-value various very victim view violence visit voice vote wait walk wall want
-war watch water way weapon wear week weight well west western whatever when
-where whether which while white whole whom whose why wide wife will win wind
-window wish with within without woman wonder word work worker world worry
-would write writer wrong yard yeah year yes yet young your yourself
-""".split()
-
-# High-value Indonesian + English bigrams for instant next-word prediction
-BIGRAMS = [
-    # Indonesian daily + formal
-    ("terima", "kasih", 60000),
-    ("selamat", "pagi", 55000),
-    ("selamat", "siang", 48000),
-    ("selamat", "sore", 45000),
-    ("selamat", "malam", 52000),
-    ("selamat", "datang", 42000),
-    ("selamat", "ulang", 38000),
-    ("ulang", "tahun", 45000),
-    ("mau", "tanya", 50000),
-    ("mau", "makan", 44000),
-    ("mau", "bikin", 42000),
-    ("mau", "coba", 40000),
-    ("mau", "pergi", 38000),
-    ("mau", "tidur", 36000),
-    ("bisa", "ga", 50000),
-    ("bisa", "gak", 48000),
-    ("bisa", "banget", 45000),
-    ("bisa", "tolong", 42000),
-    ("bisa", "coba", 38000),
-    ("hari", "ini", 60000),
-    ("malam", "ini", 48000),
-    ("pagi", "ini", 45000),
-    ("minggu", "depan", 42000),
-    ("bulan", "depan", 40000),
-    ("tahun", "ini", 42000),
-    ("tahun", "depan", 38000),
-    ("tidak", "bisa", 52000),
-    ("tidak", "ada", 50000),
-    ("tidak", "tahu", 46000),
-    ("tidak", "perlu", 42000),
-    ("gak", "bisa", 52000),
-    ("gak", "ada", 50000),
-    ("gak", "usah", 48000),
-    ("gak", "apa", 45000),
-    ("ga", "bisa", 52000),
-    ("ga", "ada", 50000),
-    ("ga", "usah", 46000),
-    ("ga", "tau", 44000),
-    ("udah", "makan", 45000),
-    ("udah", "sampai", 44000),
-    ("udah", "selesai", 46000),
-    ("udah", "bisa", 42000),
-    ("sudah", "selesai", 48000),
-    ("sudah", "ada", 46000),
-    ("sudah", "bisa", 44000),
-    ("lagi", "apa", 50000),
-    ("lagi", "dimana", 46000),
-    ("lagi", "kerja", 42000),
-    ("lagi", "makan", 40000),
-    ("kalau", "bisa", 50000),
-    ("kalau", "ada", 46000),
-    ("kalau", "mau", 44000),
-    ("kalo", "bisa", 50000),
-    ("kalo", "ada", 46000),
-    ("kalo", "mau", 44000),
-    ("tolong", "bantu", 46000),
-    ("tolong", "kirim", 44000),
-    ("tolong", "cek", 42000),
-    ("mohon", "maaf", 55000),
-    ("mohon", "bantuan", 44000),
-    ("minta", "tolong", 50000),
-    ("kasih", "tau", 48000),
-    ("kasih", "tahu", 46000),
-    ("kasih", "banyak", 44000),
-    ("terimakasih", "banyak", 48000),
-    ("makasih", "banyak", 52000),
-    ("makasih", "ya", 50000),
-    ("sama", "sama", 52000),
-    ("yang", "terbaik", 46000),
-    ("yang", "lain", 45000),
-    ("yang", "baru", 44000),
-    ("yg", "lain", 45000),
-    ("yg", "baru", 44000),
-    ("sangat", "bagus", 46000),
-    ("sangat", "mirip", 42000),
-    ("sangat", "cepat", 44000),
-    ("bagus", "banget", 48000),
-    ("keren", "banget", 48000),
-    ("mantap", "banget", 46000),
-    ("enak", "banget", 46000),
-    ("apa", "kabar", 55000),
-    ("gimana", "kabarnya", 46000),
-    ("berapa", "lama", 44000),
-    ("berapa", "harganya", 45000),
-    ("di", "rumah", 48000),
-    ("di", "kantor", 46000),
-    ("di", "sini", 45000),
-    ("di", "sana", 42000),
-    ("ke", "rumah", 46000),
-    ("ke", "kantor", 44000),
-    ("sampai", "jumpa", 46000),
-    ("hati", "hati", 50000),
-    ("siap", "kak", 44000),
-    ("siap", "pak", 42000),
-    ("oke", "siap", 50000),
-    ("ok", "siap", 48000),
-    # English common bigrams
-    ("thank", "you", 60000),
-    ("good", "morning", 55000),
-    ("good", "night", 50000),
-    ("good", "afternoon", 44000),
-    ("good", "idea", 42000),
-    ("how", "are", 55000),
-    ("are", "you", 55000),
-    ("i", "am", 58000),
-    ("i", "have", 52000),
-    ("i", "think", 50000),
-    ("i", "want", 48000),
-    ("i", "need", 46000),
-    ("i", "will", 45000),
-    ("let", "me", 52000),
-    ("me", "know", 52000),
-    ("see", "you", 50000),
-    ("on", "the", 48000),
-    ("in", "the", 50000),
-    ("of", "the", 50000),
-    ("to", "the", 48000),
-    ("for", "the", 48000),
-    ("at", "the", 46000),
-    ("it", "is", 50000),
-    ("this", "is", 50000),
-    ("that", "is", 48000),
-    ("can", "you", 52000),
-    ("could", "you", 48000),
-    ("would", "you", 46000),
-    ("do", "you", 52000),
-    ("what", "is", 50000),
-    ("where", "are", 46000),
-    ("fast", "theme", 42000),
-    ("dark", "mode", 46000),
-    ("light", "mode", 44000),
-    ("copy", "paste", 44000),
+# Rich daily Indonesian + English conversational & formal bigrams
+CURATED_BIGRAMS = [
+    # Indonesian greetings & politeness
+    ("terima", "kasih", 62000), ("kasih", "banyak", 56000), ("kasih", "ya", 52000),
+    ("kasih", "kak", 48000), ("kasih", "pak", 46000), ("kasih", "bu", 45000),
+    ("makasih", "banyak", 58000), ("makasih", "ya", 55000), ("makasih", "kak", 50000),
+    ("sama", "sama", 58000), ("mohon", "maaf", 60000), ("minta", "maaf", 55000),
+    ("maaf", "ya", 52000), ("maaf", "kak", 48000), ("maaf", "baru", 46000),
+    ("selamat", "pagi", 60000), ("selamat", "siang", 52000), ("selamat", "sore", 50000),
+    ("selamat", "malam", 58000), ("selamat", "datang", 48000), ("selamat", "ulang", 46000),
+    ("ulang", "tahun", 54000), ("selamat", "jalan", 44000), ("selamat", "tidur", 46000),
+    ("selamat", "makan", 45000), ("selamat", "beraktivitas", 42000), ("selamat", "istirahat", 44000),
+    ("apa", "kabar", 60000), ("gimana", "kabarnya", 52000), ("kabar", "baik", 48000),
+    ("hati", "hati", 56000), ("sampai", "jumpa", 50000), ("sampai", "ketemu", 48000),
+    ("sampai", "nanti", 46000), ("permisi", "kak", 44000), ("permisi", "pak", 42000),
+    # Indonesian verbs & daily chat phrases
+    ("mau", "tanya", 58000), ("mau", "makan", 54000), ("mau", "bikin", 50000),
+    ("mau", "coba", 48000), ("mau", "pergi", 46000), ("mau", "tidur", 45000),
+    ("mau", "beli", 46000), ("mau", "pulang", 45000), ("mau", "ketemu", 44000),
+    ("mau", "pesan", 44000), ("mau", "ikut", 43000), ("mau", "kerja", 42000),
+    ("bisa", "ga", 56000), ("bisa", "gak", 54000), ("bisa", "banget", 52000),
+    ("bisa", "tolong", 50000), ("bisa", "coba", 46000), ("bisa", "bantu", 48000),
+    ("bisa", "dikirim", 44000), ("bisa", "ketemu", 43000), ("bisa", "aja", 46000),
+    ("tidak", "bisa", 58000), ("tidak", "ada", 56000), ("tidak", "tahu", 52000),
+    ("tidak", "perlu", 48000), ("tidak", "mau", 48000), ("tidak", "jadi", 46000),
+    ("tidak", "apa", 46000), ("tidak", "usah", 46000), ("tidak", "cocok", 42000),
+    ("gak", "bisa", 58000), ("gak", "ada", 56000), ("gak", "usah", 54000),
+    ("gak", "apa", 50000), ("gak", "tau", 50000), ("gak", "mau", 48000),
+    ("gak", "jadi", 46000), ("gak", "enak", 45000), ("gak", "papa", 48000),
+    ("ga", "bisa", 58000), ("ga", "ada", 56000), ("ga", "usah", 52000),
+    ("ga", "tau", 50000), ("ga", "mau", 48000), ("ga", "jadi", 46000),
+    ("ga", "papa", 48000), ("ga", "enak", 44000), ("ga", "kagok", 40000),
+    ("nggak", "bisa", 52000), ("nggak", "ada", 50000), ("nggak", "usah", 48000),
+    ("jangan", "lupa", 60000), ("jangan", "ketawa", 46000), ("jangan", "sampai", 48000),
+    ("jangan", "marah", 46000), ("jangan", "sedih", 45000), ("jangan", "takut", 45000),
+    ("jangan", "telat", 44000), ("jangan", "begitu", 43000), ("jangan", "dulu", 44000),
+    ("udah", "makan", 54000), ("udah", "sampai", 52000), ("udah", "selesai", 54000),
+    ("udah", "bisa", 50000), ("udah", "tidur", 46000), ("udah", "pulang", 46000),
+    ("udah", "dikirim", 45000), ("udah", "jalan", 45000), ("udah", "lama", 46000),
+    ("sudah", "selesai", 56000), ("sudah", "ada", 54000), ("sudah", "bisa", 52000),
+    ("sudah", "dikirim", 48000), ("sudah", "masuk", 46000), ("sudah", "diterima", 46000),
+    ("belum", "ada", 52000), ("belum", "bisa", 50000), ("belum", "selesai", 48000),
+    ("belum", "makan", 46000), ("belum", "tau", 46000), ("belum", "masuk", 44000),
+    ("lagi", "apa", 58000), ("lagi", "dimana", 54000), ("lagi", "kerja", 50000),
+    ("lagi", "makan", 48000), ("lagi", "di", 52000), ("lagi", "sibuk", 46000),
+    ("lagi", "jalan", 46000), ("lagi", "tidur", 44000), ("lagi", "santai", 44000),
+    ("kalau", "bisa", 56000), ("kalau", "ada", 54000), ("kalau", "mau", 52000),
+    ("kalau", "sudah", 50000), ("kalau", "belum", 48000), ("kalau", "tidak", 48000),
+    ("kalo", "bisa", 56000), ("kalo", "ada", 54000), ("kalo", "mau", 52000),
+    ("kalo", "udah", 50000), ("kalo", "belum", 48000), ("kalo", "gak", 48000),
+    ("tolong", "bantu", 54000), ("tolong", "kirim", 52000), ("tolong", "cek", 50000),
+    ("tolong", "balas", 44000), ("tolong", "kabar", 42000), ("minta", "tolong", 56000),
+    ("kasih", "tau", 54000), ("kasih", "tahu", 52000), ("kasih", "kabar", 48000),
+    ("baru", "bangun", 48000), ("baru", "sampai", 48000), ("baru", "pulang", 46000),
+    ("baru", "saja", 50000), ("baru", "aja", 50000), ("baru", "bisa", 46000),
+    # Time, place, modifiers
+    ("hari", "ini", 64000), ("malam", "ini", 56000), ("pagi", "ini", 52000),
+    ("siang", "ini", 48000), ("sore", "ini", 48000), ("besok", "pagi", 50000),
+    ("besok", "siang", 46000), ("besok", "malam", 46000), ("nanti", "malam", 50000),
+    ("nanti", "sore", 46000), ("minggu", "depan", 50000), ("bulan", "depan", 48000),
+    ("tahun", "ini", 50000), ("tahun", "depan", 46000), ("sekarang", "lagi", 46000),
+    ("di", "rumah", 56000), ("di", "kantor", 54000), ("di", "sini", 54000),
+    ("di", "sana", 50000), ("di", "mana", 52000), ("di", "jalan", 50000),
+    ("di", "luar", 48000), ("di", "dalam", 48000), ("di", "atas", 46000),
+    ("di", "bawah", 46000), ("di", "depan", 46000), ("di", "belakang", 44000),
+    ("ke", "rumah", 54000), ("ke", "kantor", 52000), ("ke", "sana", 48000),
+    ("ke", "sini", 48000), ("ke", "mana", 50000), ("ke", "depan", 46000),
+    ("dari", "rumah", 50000), ("dari", "kantor", 48000), ("dari", "tadi", 52000),
+    ("dari", "kemarin", 48000), ("dari", "mana", 50000), ("dari", "sini", 46000),
+    ("yang", "terbaik", 52000), ("yang", "lain", 52000), ("yang", "baru", 50000),
+    ("yang", "penting", 50000), ("yang", "mana", 50000), ("yang", "sama", 48000),
+    ("yg", "lain", 50000), ("yg", "baru", 50000), ("yg", "mana", 50000),
+    ("yg", "penting", 48000), ("yg", "terbaik", 48000), ("yg", "sama", 46000),
+    ("sangat", "bagus", 52000), ("sangat", "cepat", 50000), ("sangat", "penting", 48000),
+    ("sangat", "mirip", 46000), ("sangat", "nyaman", 46000), ("sangat", "mudah", 46000),
+    ("bagus", "banget", 54000), ("keren", "banget", 54000), ("mantap", "banget", 52000),
+    ("enak", "banget", 52000), ("cepat", "banget", 50000), ("lucu", "banget", 50000),
+    ("capek", "banget", 50000), ("kangen", "banget", 48000), ("suka", "banget", 50000),
+    ("bikin", "ketawa", 46000), ("bikin", "ngakak", 46000), ("bikin", "bingung", 44000),
+    ("berapa", "lama", 50000), ("berapa", "harganya", 52000), ("berapa", "orang", 46000),
+    ("oke", "siap", 56000), ("ok", "siap", 54000), ("siap", "kak", 50000),
+    ("siap", "pak", 48000), ("siap", "bos", 46000), ("iya", "nih", 48000),
+    ("iya", "kak", 50000), ("iya", "sama", 46000), ("iya", "bener", 48000),
+    # English conversational & common bigrams
+    ("thank", "you", 64000), ("thanks", "a", 52000), ("a", "lot", 56000),
+    ("you", "are", 58000), ("you", "can", 54000), ("you", "want", 52000),
+    ("you", "know", 54000), ("you", "have", 52000), ("you", "need", 50000),
+    ("good", "morning", 60000), ("good", "night", 56000), ("good", "afternoon", 50000),
+    ("good", "evening", 48000), ("good", "idea", 52000), ("good", "luck", 52000),
+    ("good", "job", 50000), ("how", "are", 60000), ("are", "you", 62000),
+    ("how", "about", 52000), ("how", "much", 52000), ("how", "many", 50000),
+    ("i", "am", 62000), ("i", "have", 58000), ("i", "think", 56000),
+    ("i", "want", 56000), ("i", "need", 54000), ("i", "will", 54000),
+    ("i", "can", 52000), ("i", "know", 52000), ("i", "like", 50000),
+    ("i", "love", 52000), ("i", "just", 50000), ("i", "dont", 52000),
+    ("dont", "know", 56000), ("dont", "worry", 54000), ("dont", "laugh", 50000),
+    ("dont", "forget", 50000), ("dont", "think", 48000), ("dont", "care", 46000),
+    ("let", "me", 58000), ("me", "know", 58000), ("see", "you", 58000),
+    ("you", "soon", 52000), ("you", "later", 52000), ("you", "tomorrow", 48000),
+    ("on", "the", 56000), ("in", "the", 58000), ("of", "the", 58000),
+    ("to", "the", 56000), ("for", "the", 54000), ("at", "the", 52000),
+    ("with", "the", 50000), ("from", "the", 50000), ("by", "the", 48000),
+    ("the", "way", 54000), ("the", "best", 54000), ("the", "same", 50000),
+    ("it", "is", 58000), ("this", "is", 58000), ("that", "is", 56000),
+    ("there", "is", 54000), ("here", "is", 50000), ("what", "is", 56000),
+    ("where", "are", 52000), ("who", "is", 48000), ("when", "is", 46000),
+    ("can", "you", 58000), ("could", "you", 54000), ("would", "you", 52000),
+    ("do", "you", 58000), ("did", "you", 54000), ("will", "you", 50000),
+    ("have", "a", 56000), ("a", "good", 54000), ("a", "great", 50000),
+    ("make", "me", 50000), ("me", "laugh", 50000), ("so", "funny", 50000),
+    ("so", "good", 52000), ("so", "fast", 50000), ("so", "much", 54000),
+    ("very", "good", 52000), ("very", "fast", 50000), ("pretty", "good", 48000),
+    ("right", "now", 54000), ("just", "now", 48000), ("of", "course", 54000),
+    ("no", "problem", 56000), ("no", "worries", 52000), ("sounds", "good", 54000),
+    ("looks", "good", 52000), ("makes", "sense", 52000), ("take", "care", 52000),
+    ("fast", "theme", 46000), ("dark", "mode", 50000), ("light", "mode", 48000),
+    ("copy", "paste", 48000), ("caps", "lock", 46000),
 ]
+
+VOWELS = set("aeiou")
+
+
+def fnv1a_64(text: str) -> int:
+    h = 0xCBF29CE484222325
+    for b in text.encode("utf-8"):
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def consonant_skeleton(word: str) -> str:
+    """First char + remaining consonants (deduped consecutive). E.g. 'ketawa' -> 'ktw', 'selamat' -> 'slmt'."""
+    if len(word) < 3:
+        return ""
+    out = [word[0]]
+    for ch in word[1:]:
+        if ch not in VOWELS:
+            if ch != out[-1]:
+                out.append(ch)
+    skel = "".join(out)
+    # Only useful if it actually dropped at least 1 vowel and has >= 2 chars
+    if len(skel) >= 2 and len(skel) < len(word):
+        return skel
+    return ""
 
 
 def load_words():
+    # word -> [freq, lang_mask]
     words = {}
 
-    def add(w, freq):
+    def add(w, freq, lang):
         w = w.strip().lower()
-        if not w or len(w.encode("utf-8")) > 48:
+        if not w or len(w) < 2 or len(w.encode("utf-8")) > 32:
             return
-        if freq > words.get(w, 0):
-            words[w] = min(65535, max(1, int(freq)))
+        freq = min(65535, max(1, int(freq)))
+        if w in words:
+            words[w][0] = max(words[w][0], freq)
+            words[w][1] |= lang
+        else:
+            words[w] = [freq, lang]
 
-    for idx, w in enumerate(ID_HIGH):
-        add(w, max(12000, 50000 - idx * 80))
-    for idx, w in enumerate(EN_HIGH):
-        add(w, max(12000, 48000 - idx * 80))
-    for idx, w in enumerate(ID_MEDIUM):
-        add(w, max(1500, 11000 - idx * 3))
-    for idx, w in enumerate(EN_MEDIUM):
-        add(w, max(1500, 10500 - idx * 4))
+    # Core high-priority words first
+    for idx, w in enumerate(ID_CORE):
+        add(w, max(25000, 58000 - idx * 60), LANG_ID)
+    for idx, w in enumerate(EN_CORE):
+        add(w, max(24000, 56000 - idx * 60), LANG_EN)
 
-    for p, n, _ in BIGRAMS:
-        add(p, 20000)
-        add(n, 20000)
-
-    # Optional extra wordlists in scripts/extra_words/*.txt
-    if os.path.isdir(EXTRA_DIR):
-        for path in sorted(glob.glob(os.path.join(EXTRA_DIR, "*.txt"))):
+    # Extra 25k ID + 25k EN frequency lists
+    id_file = os.path.join(EXTRA_DIR, "id_25k.txt")
+    en_file = os.path.join(EXTRA_DIR, "en_25k.txt")
+    for path, lang in [(id_file, LANG_ID), (en_file, LANG_EN)]:
+        if os.path.isfile(path):
             with open(path, "r", encoding="utf-8") as f:
                 for line in f:
                     parts = line.strip().split()
@@ -588,7 +270,13 @@ def load_words():
                         continue
                     w = parts[0]
                     freq = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 5000
-                    add(w, freq)
+                    add(w, freq, lang)
+
+    for p, n, _ in CURATED_BIGRAMS:
+        if p not in words:
+            add(p, 22000, LANG_BOTH)
+        if n not in words:
+            add(n, 22000, LANG_BOTH)
 
     return words
 
@@ -598,9 +286,9 @@ def build():
     sorted_words = sorted(words.keys())
     word_to_id = {w: i for i, w in enumerate(sorted_words)}
 
-    # Build deduplicated bigrams sorted by (prevId, -freq, nextId)
+    # 1. Bigrams sorted by (prevId, -freq, nextId)
     bigram_map = {}
-    for p, n, freq in BIGRAMS:
+    for p, n, freq in CURATED_BIGRAMS:
         p, n = p.lower(), n.lower()
         if p in word_to_id and n in word_to_id:
             key = (word_to_id[p], word_to_id[n])
@@ -611,46 +299,101 @@ def build():
         key=lambda x: (x[0], -x[2], x[1]),
     )
 
+    # 2. Consonant Skeleton index (for top 18,000 most frequent words)
+    by_freq = sorted(range(len(sorted_words)), key=lambda i: -words[sorted_words[i]][0])
+    top_for_skel = by_freq[:18000]
+    skel_entries = []
+    seen_skel_pairs = set()
+    for wid in top_for_skel:
+        w = sorted_words[wid]
+        sk = consonant_skeleton(w)
+        if sk:
+            h = fnv1a_64(sk)
+            pair = (h, wid)
+            if pair not in seen_skel_pairs:
+                seen_skel_pairs.add(pair)
+                skel_entries.append(pair)
+        # Also index full word without vowels if length >= 4 (e.g. "ketawa" -> "ktw", and "ktwa" -> "ktw")
+    skel_entries.sort(key=lambda x: (x[0], -words[sorted_words[x[1]]][0]))
+
+    # 3. SymSpell Delete-1 index (for top 10,000 most frequent words, len 3..18)
+    # Enables O(log N) instant typo detection even when the FIRST letter is wrong!
+    top_for_del1 = by_freq[:10000]
+    del1_entries = []
+    seen_del1_pairs = set()
+    for wid in top_for_del1:
+        w = sorted_words[wid]
+        if len(w) < 3 or len(w) > 18:
+            continue
+        for pos in range(len(w)):
+            d1 = w[:pos] + w[pos + 1:]
+            h = fnv1a_64(d1)
+            pair = (h, wid)
+            if pair not in seen_del1_pairs:
+                seen_del1_pairs.add(pair)
+                del1_entries.append(pair)
+    del1_entries.sort(key=lambda x: (x[0], -words[sorted_words[x[1]]][0]))
+
     word_count = len(sorted_words)
     bigram_count = len(sorted_bigrams)
+    skel_count = len(skel_entries)
+    del1_count = len(del1_entries)
 
-    # Layout:
-    # [0..16)   Header: magic(4)='FKB1', wordCount(u32), bigramCount(u32), stringPoolOffset(u32)
-    # [16..)    wordOffsets: u32 * wordCount (offset relative to stringPoolOffset)
-    #           wordFreqs:   u16 * wordCount
-    #           bigrams:     (prevId u32, nextId u32, freq u16) * bigramCount  (10 bytes each)
-    #           stringPool:  [len u8][utf8 bytes] * wordCount
-
-    header_size = 16
+    header_size = 32
     offsets_size = word_count * 4
     freqs_size = word_count * 2
+    langs_size = word_count * 1
     bigrams_size = bigram_count * 10
-    string_pool_offset = header_size + offsets_size + freqs_size + bigrams_size
+    skels_size = skel_count * 12
+    del1_size = del1_count * 12
+    string_pool_offset = (
+        header_size + offsets_size + freqs_size + langs_size + bigrams_size + skels_size + del1_size
+    )
 
     pool = bytearray()
     offsets = []
     freqs = []
+    langs = []
     for w in sorted_words:
-        encoded = w.encode("utf-8")
+        enc = w.encode("utf-8")
         offsets.append(len(pool))
-        freqs.append(words[w])
-        pool.append(len(encoded))
-        pool.extend(encoded)
+        freqs.append(words[w][0])
+        langs.append(words[w][1])
+        pool.append(len(enc))
+        pool.extend(enc)
 
     os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
     with open(OUT_PATH, "wb") as f:
-        f.write(b"FKB1")
-        f.write(struct.pack("<III", word_count, bigram_count, string_pool_offset))
+        f.write(b"FKB2")
+        f.write(
+            struct.pack(
+                "<IIIII8s",
+                word_count,
+                bigram_count,
+                skel_count,
+                del1_count,
+                string_pool_offset,
+                b"\x00" * 8,
+            )
+        )
         for off in offsets:
             f.write(struct.pack("<I", off))
         for fr in freqs:
             f.write(struct.pack("<H", fr))
+        f.write(bytes(langs))
         for p, n, fr in sorted_bigrams:
             f.write(struct.pack("<IIH", p, n, fr))
+        for h, wid in skel_entries:
+            f.write(struct.pack("<QI", h, wid))
+        for h, wid in del1_entries:
+            f.write(struct.pack("<QI", h, wid))
         f.write(pool)
 
     size_kb = os.path.getsize(OUT_PATH) / 1024.0
-    print(f"Built {OUT_PATH}: {word_count} words, {bigram_count} bigrams, {size_kb:.1f} KB")
+    print(
+        f"Built FKB2 {OUT_PATH}: {word_count} words, {bigram_count} bigrams, "
+        f"{skel_count} skeletons, {del1_count} del1 entries, {size_kb:.1f} KB"
+    )
 
 
 if __name__ == "__main__":

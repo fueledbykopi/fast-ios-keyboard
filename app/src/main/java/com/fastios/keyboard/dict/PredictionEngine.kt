@@ -15,10 +15,11 @@ data class SuggestionItem(
 )
 
 /**
- * Ultra-fast bilingual (ID + EN) prediction engine:
+ * Ultra-fast bilingual (ID + EN) prediction engine (FKB2):
  * - Strictly NO autocorrect and NO auto-capital
- * - Combines Text Shortcuts + Self-Learned User Words/Bigrams + 43k+ mmap ID/EN Dictionary
- * - Always runs fuzzy typo + vowel-drop matching when typed word isn't an exact known word
+ * - SymSpell Delete-1 + Consonant Skeleton + Stretch Normalizer + 2D QWERTY spatial reranking
+ * - Context Bigram reranking + Language-Lock (ID vs EN)
+ * - 26-bit Dynamic Hit-Box next-char mask
  */
 class PredictionEngine(
     context: Context,
@@ -64,6 +65,13 @@ class PredictionEngine(
         }
     }
 
+    /** 26-bit mask of most likely next letters ('a'..'z') for Dynamic Hit-Box. */
+    fun likelyNextCharMask(currentWord: String): Int {
+        val lower = currentWord.lowercase()
+        if (lower.isEmpty()) return 0
+        return mmapDict.getLikelyNextCharMask(lower)
+    }
+
     fun suggest(
         currentWord: String,
         prevWord: String?,
@@ -84,6 +92,13 @@ class PredictionEngine(
         }
 
         val lower = currentWord.lowercase()
+        val prevLower = prevWord?.lowercase()?.takeIf { it.isNotEmpty() }
+
+        // Detect active language context from previous word (Language-Lock)
+        val preferredLang = if (prevLower != null) {
+            val l = mmapDict.getWordLang(prevLower)
+            if (l == MmapDictionary.LANG_ID || l == MmapDictionary.LANG_EN) l else 0
+        } else 0
 
         // 1. Text Shortcuts
         if (lower.isNotEmpty()) {
@@ -116,32 +131,30 @@ class PredictionEngine(
             }
         }
 
-        // 2. Prefix completion + Vowel-drop + Typo suggestions
+        // 2. Prefix completion + SymSpell / Skeleton / Context Typo suggestions
         if (lower.isNotEmpty()) {
             val merged = LinkedHashMap<String, Int>()
 
             // 2a. Learned user words (exact prefix)
             for ((w, freq) in userWords) {
                 if (w.lowercase().startsWith(lower) && !w.equals(currentWord, ignoreCase = true)) {
-                    merged[w] = 140_000 + freq * 500
+                    merged[w] = 160_000 + freq * 500
                 }
             }
 
-            // 2b. mmap ID + EN exact prefix completions
-            for (m in mmapDict.suggestPrefix(lower, limit + 2)) {
+            // 2b. mmap ID + EN exact prefix completions (with Language-Lock)
+            for (m in mmapDict.suggestPrefix(lower, preferredLang, limit + 2)) {
                 if (!merged.containsKey(m.word)) {
-                    merged[m.word] = 75_000 + m.score
+                    merged[m.word] = 85_000 + m.score
                 }
             }
 
-            // 2c. Typo + Vowel-drop fuzzy suggestions whenever:
-            //     - fewer than `limit` prefix hits, OR
-            //     - the typed string isn't a known word (e.g. "ktwa", "lauhf", "slmt")
+            // 2c. Smart Typo + Skeleton + SymSpell + Context Bigram Reranking
             val knownExact = mmapDict.isKnownWord(lower) || userWords.containsKey(currentWord)
             if (lower.length >= 2 && (merged.size < limit || !knownExact)) {
                 val maxCost = if (lower.length <= 4) 5 else 7
 
-                // Check learned user words for typos / vowel-drop too
+                // Check learned user words for typos / vowel-drop
                 for ((w, freq) in userWords) {
                     val wl = w.lowercase()
                     if (wl == lower || merged.containsKey(w)) continue
@@ -150,17 +163,16 @@ class PredictionEngine(
                     val editCost = mmapDict.weightedDamerauDistance(lower, wl, minOf(maxCost, subCost - 1))
                     val best = minOf(subCost, editCost)
                     if (best in 1..maxCost) {
-                        merged[w] = (90_000 + freq * 400) / (best + 1)
+                        merged[w] = (100_000 + freq * 400) / (best + 1)
                     }
                 }
 
-                // Check 43k+ mmap ID + EN dictionary for typos & vowel-drops
-                for (f in mmapDict.suggestFuzzy(lower, limit + 2)) {
+                // FKB2 SymSpell + Skeleton + Context Bigram + Language-Lock typo matches
+                for (f in mmapDict.suggestSmartTypos(lower, prevLower, preferredLang, limit + 2)) {
                     val existing = merged[f.word]
-                    // Boost fuzzy typo match above obscure prefix completions if current word is unknown
-                    val fuzzyScore = if (!knownExact) 80_000 + f.score else f.score
-                    if (existing == null || fuzzyScore > existing) {
-                        merged[f.word] = fuzzyScore
+                    val typoScore = if (!knownExact) 95_000 + f.score else f.score
+                    if (existing == null || typoScore > existing) {
+                        merged[f.word] = typoScore
                     }
                 }
             }
@@ -179,9 +191,8 @@ class PredictionEngine(
             return out
         }
 
-        // 3. Next-word prediction after space
-        if (!prevWord.isNullOrBlank()) {
-            val prevLower = prevWord.lowercase()
+        // 3. Next-word prediction after space (user learned bigrams + FKB2 curated bigrams)
+        if (prevLower != null) {
             val seen = HashSet<String>()
 
             for ((nextW, _) in db.getUserBigrams(prevLower, limit)) {

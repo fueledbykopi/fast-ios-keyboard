@@ -40,7 +40,6 @@ object ThemePresets {
     const val ID_ROSE = "soft_rose"
     const val ID_GRAD_OCEAN = "grad_ocean"
     const val ID_GRAD_SUNSET = "grad_sunset"
-    const val ID_CUSTOM_IMAGE = "custom_image"
 
     val presets: List<KeyboardTheme> = listOf(
         KeyboardTheme(
@@ -266,26 +265,6 @@ object ThemePresets {
             popupFg = Color.parseColor("#FFFFFF"),
             chipBg = Color.parseColor("#28FFFFFF"),
             chipFg = Color.parseColor("#FFFFFF")
-        ),
-        KeyboardTheme(
-            id = ID_CUSTOM_IMAGE,
-            name = "Custom Photo (Gallery)",
-            isFastMode = false,
-            bgColor = Color.parseColor("#111318"),
-            topBarBg = Color.parseColor("#48000000"),
-            topBarDivider = Color.parseColor("#20FFFFFF"),
-            keyBg = Color.parseColor("#33FFFFFF"),
-            keyFg = Color.parseColor("#FFFFFF"),
-            keyPressedBg = Color.parseColor("#55FFFFFF"),
-            actionKeyBg = Color.parseColor("#55000000"),
-            actionKeyFg = Color.parseColor("#FFFFFF"),
-            enterKeyBg = Color.parseColor("#0A84FF"),
-            enterKeyFg = Color.parseColor("#FFFFFF"),
-            keyShadowColor = Color.parseColor("#66000000"),
-            popupBg = Color.parseColor("#1E293B"),
-            popupFg = Color.parseColor("#FFFFFF"),
-            chipBg = Color.parseColor("#2AFFFFFF"),
-            chipFg = Color.parseColor("#FFFFFF")
         )
     )
 
@@ -308,16 +287,6 @@ class ThemePrefs(context: Context) {
         get() = prefs.getInt("height_level", 3).coerceIn(1, 5)
         set(value) = prefs.edit().putInt("height_level", value.coerceIn(1, 5)).apply()
 
-    /** 15..90 percent brightness for custom photo wallpaper */
-    var wallpaperBrightness: Int
-        get() = prefs.getInt("wallpaper_brightness", 55).coerceIn(15, 90)
-        set(value) = prefs.edit().putInt("wallpaper_brightness", value.coerceIn(15, 90)).apply()
-
-    /** Internal app file path for resized custom wallpaper */
-    var wallpaperPath: String?
-        get() = prefs.getString("wallpaper_path", null)
-        set(value) = prefs.edit().putString("wallpaper_path", value).apply()
-
     /** Extra bottom clearance in dp above navigation bar / minimize arrow (0..40dp) */
     var bottomPaddingDp: Int
         get() = prefs.getInt("bottom_padding_dp", 14).coerceIn(0, 40)
@@ -338,7 +307,6 @@ class ThemePrefs(context: Context) {
         .put("key_borders", keyBorders)
         .put("height_level", heightLevel)
         .put("bottom_padding_dp", bottomPaddingDp)
-        .put("wallpaper_brightness", wallpaperBrightness)
 
     fun applyJson(obj: JSONObject?) {
         if (obj == null) return
@@ -346,6 +314,5 @@ class ThemePrefs(context: Context) {
         if (obj.has("key_borders")) keyBorders = obj.getBoolean("key_borders")
         if (obj.has("height_level")) heightLevel = obj.getInt("height_level")
         if (obj.has("bottom_padding_dp")) bottomPaddingDp = obj.getInt("bottom_padding_dp")
-        if (obj.has("wallpaper_brightness")) wallpaperBrightness = obj.getInt("wallpaper_brightness")
     }
 }

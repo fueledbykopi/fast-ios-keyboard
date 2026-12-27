@@ -28,12 +28,12 @@ import com.fastios.keyboard.theme.ThemePrefs
 import com.fastios.keyboard.ui.SettingsActivity
 
 /**
- * FastIOS Keyboard InputMethodService:
+ * FastIOS Keyboard InputMethodService (v1.1.0):
  * - Zero autocorrect, zero auto-capital
- * - Bilingual (ID + EN) mmap prediction + typo-tolerant fuzzy suggestions + self-learning
- * - Big centered suggestion slots (48dp bar) for easy thumb reach
- * - Navigation bar / swipe gesture pill inset protection
- * - Real inline keyboard search for Emoji & Clipboard panels
+ * - FKB2 SymSpell + Consonant Skeleton + Context Bigram + Language-Lock predictions
+ * - Invisible Dynamic Hit-Box (4-byte bitmask)
+ * - Long-Press Shift (or double-tap Shift) -> CAPS LOCK
+ * - Big centered suggestion slots (48dp bar) & bottom gesture-pill clearance
  */
 class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
@@ -60,8 +60,10 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
     private val inlineSearchQuery = StringBuilder()
 
     private var layoutMode: LayoutMode = LayoutMode.ALPHA
-    private var shifted: Boolean = false
+    private var shiftState: ShiftState = ShiftState.OFF
+    private var lastShiftTapMs: Long = 0L
     private var lastDeletedUndo: String = ""
+    private var lastNavInsetBottomPx: Int = 0
 
     private var clipboardManager: ClipboardManager? = null
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
@@ -112,7 +114,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             setBackgroundColor(theme.bgColor)
         }
 
-        // Top Bar: [Clipboard] -- [3 BIG CENTERED SUGGESTIONS] -- [Settings]
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -136,7 +137,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         bar.addView(sugRow)
         bar.addView(settingsBtn)
 
-        // Inline search slot (hidden unless searching Emoji or Clipboard)
         val searchSlot = FrameLayout(this).apply {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
@@ -157,15 +157,12 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             applyConfig(
                 newTheme = theme,
                 borders = prefs.keyBorders,
-                heightDp = prefs.keyHeightDp(),
-                wallPath = prefs.wallpaperPath,
-                wallBrightness = prefs.wallpaperBrightness
+                heightDp = prefs.keyHeightDp()
             )
-            setKeyboardState(layoutMode, shifted)
+            setKeyboardState(layoutMode, shiftState)
         }
         slot.addView(kb)
 
-        // Bottom spacer that keeps the bottom key row cleanly ABOVE the minimize arrow (⌄) & swipe gesture pill
         val spacer = View(this).apply {
             setBackgroundColor(theme.bgColor)
             layoutParams = LinearLayout.LayoutParams(
@@ -205,7 +202,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        shifted = false
+        shiftState = ShiftState.OFF
         layoutMode = LayoutMode.ALPHA
         lastDeletedUndo = ""
         exitInlineSearch()
@@ -243,8 +240,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         db.close()
     }
 
-    private var lastNavInsetBottomPx: Int = 0
-
     private fun computeBottomClearancePx(navInsetBottom: Int): Int {
         if (navInsetBottom > 0) lastNavInsetBottomPx = navInsetBottom
         if (isLandscape()) return 0
@@ -281,11 +276,9 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         keyboardView?.applyConfig(
             newTheme = theme,
             borders = prefs.keyBorders,
-            heightDp = prefs.keyHeightDp(),
-            wallPath = prefs.wallpaperPath,
-            wallBrightness = prefs.wallpaperBrightness
+            heightDp = prefs.keyHeightDp()
         )
-        keyboardView?.setKeyboardState(layoutMode, shifted)
+        keyboardView?.setKeyboardState(layoutMode, shiftState)
     }
 
     private fun makeTopIcon(symbol: String, onClick: () -> Unit): TextView {
@@ -339,9 +332,10 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
     private fun startInlineSearch(mode: InlineSearchMode) {
         val searchSlot = inlineSearchSlot ?: return
-        showPanel(PanelType.KEYS) // Keep KeyboardCanvasView visible so user can type!
+        showPanel(PanelType.KEYS)
         inlineSearchMode = mode
         inlineSearchQuery.setLength(0)
+        keyboardView?.setLikelyNextCharMask(0)
 
         topBar?.visibility = View.GONE
         searchSlot.removeAllViews()
@@ -398,29 +392,43 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         }
     }
 
+    // ---------- SHIFT & CAPS LOCK ----------
+
+    private fun handleShiftTap() {
+        val now = System.currentTimeMillis()
+        shiftState = when (shiftState) {
+            ShiftState.CAPS_LOCK -> ShiftState.OFF
+            ShiftState.SHIFTED -> if (now - lastShiftTapMs <= 340L) ShiftState.CAPS_LOCK else ShiftState.OFF
+            ShiftState.OFF -> ShiftState.SHIFTED
+        }
+        lastShiftTapMs = now
+        keyboardView?.setKeyboardState(layoutMode, shiftState)
+    }
+
+    override fun onShiftLongPress() {
+        shiftState = if (shiftState == ShiftState.CAPS_LOCK) ShiftState.OFF else ShiftState.CAPS_LOCK
+        keyboardView?.setKeyboardState(layoutMode, shiftState)
+    }
+
     // ---------- KEYBOARD CALLBACKS ----------
 
     override fun onKeyPress(key: KeySpec) {
-        // Route keystrokes to live Emoji / Clipboard search when Inline Search Mode is active
         if (inlineSearchMode != InlineSearchMode.NONE) {
             when (key.type) {
-                KeyType.SHIFT -> {
-                    shifted = !shifted
-                    keyboardView?.setKeyboardState(layoutMode, shifted)
-                }
+                KeyType.SHIFT -> handleShiftTap()
                 KeyType.SYMBOLS -> {
                     layoutMode = LayoutMode.SYMBOLS_1
-                    shifted = false
-                    keyboardView?.setKeyboardState(layoutMode, shifted)
+                    shiftState = ShiftState.OFF
+                    keyboardView?.setKeyboardState(layoutMode, shiftState)
                 }
                 KeyType.SYMBOLS_MORE -> {
                     layoutMode = LayoutMode.SYMBOLS_2
-                    keyboardView?.setKeyboardState(layoutMode, shifted)
+                    keyboardView?.setKeyboardState(layoutMode, shiftState)
                 }
                 KeyType.ALPHA -> {
                     layoutMode = LayoutMode.ALPHA
-                    shifted = false
-                    keyboardView?.setKeyboardState(layoutMode, shifted)
+                    shiftState = ShiftState.OFF
+                    keyboardView?.setKeyboardState(layoutMode, shiftState)
                 }
                 KeyType.BACKSPACE -> {
                     if (inlineSearchQuery.isNotEmpty()) {
@@ -435,9 +443,9 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
                 KeyType.ENTER, KeyType.EMOJI -> exitInlineSearch()
                 KeyType.CHAR -> {
                     inlineSearchQuery.append(key.output)
-                    if (shifted) {
-                        shifted = false
-                        keyboardView?.setKeyboardState(layoutMode, shifted)
+                    if (shiftState == ShiftState.SHIFTED) {
+                        shiftState = ShiftState.OFF
+                        keyboardView?.setKeyboardState(layoutMode, shiftState)
                     }
                     inlineSearchHolder?.updateQuery(inlineSearchQuery.toString())
                 }
@@ -447,26 +455,23 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
         val ic = currentInputConnection ?: return
         when (key.type) {
-            KeyType.SHIFT -> {
-                shifted = !shifted
-                keyboardView?.setKeyboardState(layoutMode, shifted)
-            }
+            KeyType.SHIFT -> handleShiftTap()
 
             KeyType.SYMBOLS -> {
                 layoutMode = LayoutMode.SYMBOLS_1
-                shifted = false
-                keyboardView?.setKeyboardState(layoutMode, shifted)
+                shiftState = ShiftState.OFF
+                keyboardView?.setKeyboardState(layoutMode, shiftState)
             }
 
             KeyType.SYMBOLS_MORE -> {
                 layoutMode = LayoutMode.SYMBOLS_2
-                keyboardView?.setKeyboardState(layoutMode, shifted)
+                keyboardView?.setKeyboardState(layoutMode, shiftState)
             }
 
             KeyType.ALPHA -> {
                 layoutMode = LayoutMode.ALPHA
-                shifted = false
-                keyboardView?.setKeyboardState(layoutMode, shifted)
+                shiftState = ShiftState.OFF
+                keyboardView?.setKeyboardState(layoutMode, shiftState)
             }
 
             KeyType.EMOJI -> togglePanel(PanelType.EMOJI)
@@ -518,9 +523,10 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             KeyType.CHAR -> {
                 lastDeletedUndo = ""
                 ic.commitText(key.output, 1)
-                if (shifted) {
-                    shifted = false
-                    keyboardView?.setKeyboardState(layoutMode, shifted)
+                // Release single-shot SHIFT; keep CAPS_LOCK active until Shift is pressed again
+                if (shiftState == ShiftState.SHIFTED) {
+                    shiftState = ShiftState.OFF
+                    keyboardView?.setKeyboardState(layoutMode, shiftState)
                 }
                 refreshSuggestions()
             }
@@ -597,7 +603,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         performBackspace()
     }
 
-    // ---------- CENTERED LARGE SUGGESTION BAR ----------
+    // ---------- CENTERED LARGE SUGGESTIONS + DYNAMIC HIT-BOX ----------
 
     private fun readWordContext(): Pair<String, String?> {
         val ic = currentInputConnection ?: return "" to null
@@ -620,12 +626,15 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         val row = suggestionRow ?: return
         val theme = prefs.currentTheme()
         val (curr, prev) = readWordContext()
+
+        // Update invisible Dynamic Hit-Box bitmask (4 bytes)
+        keyboardView?.setLikelyNextCharMask(predictor.likelyNextCharMask(curr))
+
         val items = predictor.suggest(curr, prev, lastDeletedUndo.ifEmpty { null }, limit = 3)
 
         row.removeAllViews()
         if (items.isEmpty()) return
 
-        // Place top suggestion in the center when there are 3 items (classic iOS/Gboard ergonomics)
         val ordered = if (items.size == 3) listOf(items[1], items[0], items[2]) else items
         val primaryIdx = if (items.size == 3) 1 else 0
 
@@ -669,7 +678,13 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         if (item.replaceCurrentWord && currentWord.isNotEmpty()) {
             ic.deleteSurroundingText(currentWord.length, 0)
         }
-        ic.commitText(item.insertText, 1)
+        // Respect CAPS_LOCK if user taps a suggestion while CAPS LOCK is on
+        val textToInsert = if (shiftState == ShiftState.CAPS_LOCK && !item.isShortcut) {
+            item.insertText.uppercase()
+        } else {
+            item.insertText
+        }
+        ic.commitText(textToInsert, 1)
         if (!item.isShortcut) {
             predictor.learnWordAsync(item.insertText.trim(), prevWord)
         }
