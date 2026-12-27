@@ -222,6 +222,21 @@ class SettingsActivity : Activity() {
             })
         })
 
+        val bottomPadLabel = makeSubtext("Jarak Bawah (aman dari panah minimize & gesture): +${prefs.bottomPaddingDp} dp")
+        root.addView(bottomPadLabel)
+        root.addView(SeekBar(this).apply {
+            max = 40
+            progress = prefs.bottomPaddingDp
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    prefs.bottomPaddingDp = p
+                    bottomPadLabel.text = "Jarak Bawah (aman dari panah minimize & gesture): +$p dp"
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) = Unit
+                override fun onStopTrackingTouch(sb: SeekBar?) = Unit
+            })
+        })
+
         // --- SECTION 4: ADD PINNED CLIPBOARD ---
         root.addView(makeSectionTitle("4. Tambah Teks Pinned ke Clipboard"))
         val clipLabelInput = EditText(this).apply { hint = "Judul singkat (opsional, mis: Alamat)" }

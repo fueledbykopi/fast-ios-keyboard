@@ -12,9 +12,10 @@ import kotlin.math.abs
 /**
  * Zero-heap-copy memory-mapped binary dictionary (FKB1 format).
  * Supports:
- * - O(log N) exact prefix search
- * - O(log M) next-word bigram lookup
- * - Fast QWERTY-aware Damerau-Levenshtein typo suggestions (< 1 ms, zero autocorrect)
+ * - O(log N) exact prefix completion
+ * - O(log M) next-word bigram prediction
+ * - Vowel-drop / subsequence matching (e.g. "ktwa" -> "ketawa", "slmt" -> "selamat")
+ * - 2D QWERTY-aware Damerau-Levenshtein + fuzzy prefix matching (e.g. "lauhf" -> "laugh", "kyebo" -> "keyboard")
  */
 class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : Closeable {
 
@@ -29,11 +30,11 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
     private var bigramsPos: Int = 16
     private var stringPoolPos: Int = 16
 
-    // Letter bucket ranges [startIdx, endIdx) for 'a'..'z' so fuzzy scan is instant
+    // Letter bucket ranges [startIdx, endIdx) for 'a'..'z'
     private val bucketStart = IntArray(26) { -1 }
     private val bucketEnd = IntArray(26) { -1 }
 
-    // Reusable buffers to avoid GC allocations on keystrokes
+    // Reusable buffers to keep GC allocations near zero
     private val scratch = ByteArray(64)
     private val dpPrev2 = IntArray(52)
     private val dpPrev1 = IntArray(52)
@@ -167,6 +168,8 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         return -1
     }
 
+    fun isKnownWord(wordLower: String): Boolean = findWordId(wordLower) >= 0
+
     fun suggestPrefix(prefixLower: String, limit: Int = 5): List<ScoredWord> {
         if (buffer == null || wordCount == 0 || prefixLower.isEmpty()) return emptyList()
         val prefixBytes = prefixLower.toByteArray(StandardCharsets.UTF_8)
@@ -180,7 +183,7 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
 
         val results = ArrayList<ScoredWord>(limit + 1)
         var idx = lo
-        val maxScan = minOf(wordCount, lo + 160)
+        val maxScan = minOf(wordCount, lo + 250)
         while (idx < maxScan && startsWithPrefix(idx, prefixBytes)) {
             val freq = readFreq(idx)
             if (results.size < limit || freq > results.last().score) {
@@ -195,60 +198,211 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
     }
 
     /**
-     * Fast typo-tolerant fuzzy suggestion (handles missing/extra/transposed/neighbor-key typos).
-     * Scans only buckets for the first letter and its immediate QWERTY neighbors.
+     * Multi-strategy typo & abbreviation matcher:
+     * 1. Vowel-drop / subsequence match ("ktwa" -> "ketawa", "slmt" -> "selamat", "bngt" -> "banget")
+     * 2. 2D QWERTY-aware Damerau-Levenshtein ("lauhf" -> "laugh", "bida" -> "bisa", "teh" -> "the")
+     * 3. Fuzzy prefix completion ("kyebo" -> "keyboard", "selma" -> "selamat")
      */
     fun suggestFuzzy(typedLower: String, limit: Int = 4): List<ScoredWord> {
-        if (buffer == null || wordCount == 0 || typedLower.length < 2 || typedLower.length > 28) {
+        if (buffer == null || wordCount == 0 || typedLower.length < 2 || typedLower.length > 26) {
             return emptyList()
         }
         val firstChar = typedLower[0]
         if (firstChar !in 'a'..'z') return emptyList()
 
-        val maxCost = if (typedLower.length <= 4) 2 else 4 // cost units: 1 = neighbor typo, 2 = full edit
-        val maxLenDiff = if (typedLower.length <= 4) 1 else 2
-
-        val bucketsToScan = ArrayList<Int>(6)
-        bucketsToScan.add(firstChar - 'a')
-        // Also check QWERTY neighbors of first letter (in case user mistyped the very first char)
-        for (nb in qwertyNeighbors(firstChar)) {
-            if (nb in 'a'..'z') bucketsToScan.add(nb - 'a')
-        }
-        // If user swapped first two chars (e.g. "eslamat" -> "selamat"), also check second char's bucket
-        val secondChar = typedLower[1]
-        if (secondChar in 'a'..'z' && (secondChar - 'a') !in bucketsToScan) {
-            bucketsToScan.add(secondChar - 'a')
+        // Scaled edit costs (exact=0, transpose/adjKey/vowelDrop=2, transpose+adjKey=3, farEdit=4)
+        val maxCost = when {
+            typedLower.length <= 3 -> 4
+            typedLower.length <= 5 -> 6
+            else -> 8
         }
 
         val results = ArrayList<ScoredWord>(limit + 1)
-        val typedLen = typedLower.length
+        val primaryBucket = firstChar - 'a'
+        scanBucketFuzzy(primaryBucket, typedLower, maxCost, firstCharPenalty = 0, limit = limit, results = results)
 
-        for (b in bucketsToScan) {
-            val start = bucketStart[b]
-            val end = bucketEnd[b]
-            if (start < 0) continue
-
-            val firstCharPenalty = if (b == firstChar - 'a') 0 else 1
-            for (idx in start until end) {
-                val candLen = readWordLen(idx)
-                if (abs(candLen - typedLen) > maxLenDiff || candLen < 2 || candLen > 48) continue
-
-                val cand = readWord(idx)
-                if (cand == typedLower) continue
-
-                val cost = weightedDamerauDistance(typedLower, cand, maxCost)
-                if (cost in 1..maxCost) {
-                    val freq = readFreq(idx)
-                    // Lower edit cost & higher word frequency win
-                    val effectiveCost = cost + firstCharPenalty
-                    val score = (freq * 10) / (effectiveCost * effectiveCost + 2)
-                    if (results.size < limit || score > results.last().score) {
-                        insertTopK(results, ScoredWord(cand, score), limit)
-                    }
+        // If primary bucket didn't yield strong matches, also check second char (first-2 swap) & first-char neighbors
+        val topScore = results.firstOrNull()?.score ?: 0
+        if (results.size < limit || topScore < 25_000) {
+            val extraBuckets = ArrayList<Int>(5)
+            val secondChar = typedLower[1]
+            if (secondChar in 'a'..'z' && (secondChar - 'a') != primaryBucket) {
+                extraBuckets.add(secondChar - 'a')
+            }
+            for (nb in qwertyNeighbors(firstChar)) {
+                val b = nb - 'a'
+                if (b in 0..25 && b != primaryBucket && b !in extraBuckets) {
+                    extraBuckets.add(b)
                 }
+            }
+            for (b in extraBuckets) {
+                scanBucketFuzzy(b, typedLower, maxCost - 1, firstCharPenalty = 2, limit = limit, results = results)
             }
         }
         return results
+    }
+
+    private fun scanBucketFuzzy(
+        bucket: Int,
+        typedLower: String,
+        maxCost: Int,
+        firstCharPenalty: Int,
+        limit: Int,
+        results: ArrayList<ScoredWord>
+    ) {
+        val start = bucketStart[bucket]
+        val end = bucketEnd[bucket]
+        if (start < 0) return
+
+        val typedLen = typedLower.length
+        for (idx in start until end) {
+            val candLen = readWordLen(idx)
+            if (candLen < 2 || candLen > 28) continue
+            // Quick length filter: allow longer words for vowel-drop / fuzzy-prefix completion
+            if (candLen < typedLen - 2 || candLen > typedLen + 5) continue
+
+            val freq = readFreq(idx)
+            // Skip very rare words when we already have strong results
+            if (results.size >= limit && freq < 1200 && results.last().score > 12_000) continue
+
+            val cand = readWord(idx)
+            if (cand == typedLower) continue
+
+            var bestCost = maxCost + 1
+
+            // Strategy A: Vowel-drop / ordered subsequence (e.g. "ktwa" -> "ketawa", "slmt" -> "selamat")
+            if (firstCharPenalty == 0 && candLen > typedLen && candLen <= typedLen + 4) {
+                val subCost = subsequenceCost(typedLower, cand, maxCost)
+                if (subCost < bestCost) bestCost = subCost
+            }
+
+            // Strategy B: Full-word 2D QWERTY Damerau-Levenshtein ("lauhf" -> "laugh", "bida" -> "bisa")
+            if (abs(candLen - typedLen) <= 2) {
+                val editCost = weightedDamerauDistance(typedLower, cand, bestCost - 1)
+                if (editCost < bestCost) bestCost = editCost
+            }
+
+            // Strategy C: Fuzzy prefix completion ("kyebo" -> "keyboard", "selma" -> "selamat")
+            if (typedLen >= 4 && candLen > typedLen && candLen <= typedLen + 5 && firstCharPenalty == 0) {
+                val prefDist = weightedDamerauDistance(typedLower, cand.substring(0, typedLen), minOf(3, bestCost - 2))
+                if (prefDist <= 3) {
+                    val compCost = prefDist + 2
+                    if (compCost < bestCost) bestCost = compCost
+                }
+            }
+
+            if (bestCost <= maxCost) {
+                val totalCost = bestCost + firstCharPenalty
+                // Favor low edit cost strongly, then high word frequency
+                val score = (freq * 12) / (totalCost * totalCost + 3)
+                if (results.size < limit || score > results.last().score) {
+                    insertTopK(results, ScoredWord(cand, score), limit)
+                }
+            }
+        }
+    }
+
+    /**
+     * Checks if `typed` is an ordered subsequence of `cand` (with matching first letter).
+     * Skipped vowels cost 1, skipped consonants cost 3.
+     * Example: "ktwa" in "ketawa" skips 'e'(1) + 'a'(1) => cost 2!
+     */
+    fun subsequenceCost(typed: String, cand: String, maxCost: Int): Int {
+        if (typed[0] != cand[0]) return maxCost + 1
+        var ti = 1
+        var ci = 1
+        var cost = 0
+        val tLen = typed.length
+        val cLen = cand.length
+
+        while (ti < tLen && ci < cLen) {
+            if (typed[ti] == cand[ci]) {
+                ti++
+                ci++
+            } else {
+                cost += if (isVowel(cand[ci])) 1 else 3
+                if (cost > maxCost) return maxCost + 1
+                ci++
+            }
+        }
+        if (ti < tLen) return maxCost + 1
+        // Account for any trailing chars in cand
+        while (ci < cLen) {
+            cost += if (isVowel(cand[ci])) 1 else 2
+            if (cost > maxCost) return maxCost + 1
+            ci++
+        }
+        return cost
+    }
+
+    /**
+     * Weighted Damerau-Levenshtein with QWERTY spatial awareness + transposition+neighbor support.
+     * Costs:
+     * - exact = 0
+     * - adjacent QWERTY key = 2
+     * - transposition (ab <-> ba) = 2
+     * - transposition + adjacent QWERTY key ("lauhf" -> "laugh") = 3
+     * - vowel insertion/deletion = 2
+     * - near QWERTY key (dist <= 2.1) = 3
+     * - far substitution / consonant insertion/deletion = 4
+     */
+    fun weightedDamerauDistance(a: String, b: String, maxCost: Int): Int {
+        val m = a.length
+        val n = b.length
+        if (m > 48 || n > 48 || maxCost < 0) return maxCost + 1
+
+        dpPrev1[0] = 0
+        for (j in 1..n) {
+            dpPrev1[j] = dpPrev1[j - 1] + if (isVowel(b[j - 1])) 2 else 4
+        }
+
+        for (i in 1..m) {
+            val ai = a[i - 1]
+            dpCurr[0] = dpPrev1[0] + if (isVowel(ai)) 2 else 4
+            var rowMin = dpCurr[0]
+
+            for (j in 1..n) {
+                val bj = b[j - 1]
+                val subCost = when {
+                    ai == bj -> 0
+                    areQwertyNeighbors(ai, bj) -> 2
+                    areQwertyNear(ai, bj) -> 3
+                    else -> 4
+                }
+                val delCost = if (isVowel(ai)) 2 else 4
+                val insCost = if (isVowel(bj)) 2 else 4
+
+                var best = minOf(
+                    dpPrev1[j] + delCost,
+                    dpCurr[j - 1] + insCost,
+                    dpPrev1[j - 1] + subCost
+                )
+
+                // Adjacent transposition (e.g. "teh" -> "the", "lauhg" -> "laugh")
+                // AND transposition + neighbor key (e.g. "lauhf" -> "laugh")
+                if (i > 1 && j > 1) {
+                    val prevA = a[i - 2]
+                    val prevB = b[j - 2]
+                    if (ai == prevB && prevA == bj) {
+                        val trans = dpPrev2[j - 2] + 2
+                        if (trans < best) best = trans
+                    } else if ((prevA == bj && areQwertyNeighbors(ai, prevB)) ||
+                        (ai == prevB && areQwertyNeighbors(prevA, bj))
+                    ) {
+                        val transAdj = dpPrev2[j - 2] + 3
+                        if (transAdj < best) best = transAdj
+                    }
+                }
+
+                dpCurr[j] = best
+                if (best < rowMin) rowMin = best
+            }
+            if (rowMin > maxCost) return maxCost + 1
+
+            System.arraycopy(dpPrev1, 0, dpPrev2, 0, n + 1)
+            System.arraycopy(dpCurr, 0, dpPrev1, 0, n + 1)
+        }
+        return dpPrev1[n]
     }
 
     fun suggestNextWords(prevWordLower: String, limit: Int = 4): List<ScoredWord> {
@@ -278,51 +432,6 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         return out
     }
 
-    /**
-     * Weighted Damerau-Levenshtein distance with early exit:
-     * - Exact char match: 0
-     * - QWERTY adjacent key substitution: 1
-     * - Non-adjacent substitution / insertion / deletion / transposition: 2
-     */
-    fun weightedDamerauDistance(a: String, b: String, maxCost: Int): Int {
-        val m = a.length
-        val n = b.length
-        if (m > 48 || n > 48) return maxCost + 1
-
-        for (j in 0..n) dpPrev1[j] = j * 2
-
-        for (i in 1..m) {
-            dpCurr[0] = i * 2
-            var rowMin = dpCurr[0]
-            val ai = a[i - 1]
-            for (j in 1..n) {
-                val bj = b[j - 1]
-                val subCost = when {
-                    ai == bj -> 0
-                    areQwertyNeighbors(ai, bj) -> 1
-                    else -> 2
-                }
-                var best = minOf(
-                    dpPrev1[j] + 2,       // deletion
-                    dpCurr[j - 1] + 2,    // insertion
-                    dpPrev1[j - 1] + subCost
-                )
-                // Adjacent transposition (e.g. "selmat" / "teh" -> "the")
-                if (i > 1 && j > 1 && ai == b[j - 2] && a[i - 2] == bj) {
-                    val trans = dpPrev2[j - 2] + 2
-                    if (trans < best) best = trans
-                }
-                dpCurr[j] = best
-                if (best < rowMin) rowMin = best
-            }
-            if (rowMin > maxCost) return maxCost + 1
-
-            System.arraycopy(dpPrev1, 0, dpPrev2, 0, n + 1)
-            System.arraycopy(dpCurr, 0, dpPrev1, 0, n + 1)
-        }
-        return dpPrev1[n]
-    }
-
     private fun insertTopK(list: ArrayList<ScoredWord>, item: ScoredWord, k: Int) {
         var i = list.size - 1
         while (i >= 0 && list[i].score < item.score) {
@@ -347,6 +456,15 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
     }
 
     companion object {
+        private val KEY_POS = mapOf(
+            'q' to (0f to 0f), 'w' to (0f to 1f), 'e' to (0f to 2f), 'r' to (0f to 3f), 't' to (0f to 4f),
+            'y' to (0f to 5f), 'u' to (0f to 6f), 'i' to (0f to 7f), 'o' to (0f to 8f), 'p' to (0f to 9f),
+            'a' to (1f to 0.5f), 's' to (1f to 1.5f), 'd' to (1f to 2.5f), 'f' to (1f to 3.5f),
+            'g' to (1f to 4.5f), 'h' to (1f to 5.5f), 'j' to (1f to 6.5f), 'k' to (1f to 7.5f), 'l' to (1f to 8.5f),
+            'z' to (2f to 1.5f), 'x' to (2f to 2.5f), 'c' to (2f to 3.5f), 'v' to (2f to 4.5f),
+            'b' to (2f to 5.5f), 'n' to (2f to 6.5f), 'm' to (2f to 7.5f)
+        )
+
         private val NEIGHBORS = mapOf(
             'q' to "wa", 'w' to "qesa", 'e' to "wrds", 'r' to "etfd", 't' to "rygf",
             'y' to "tuhg", 'u' to "yijh", 'i' to "uokj", 'o' to "iplk", 'p' to "ol",
@@ -356,11 +474,21 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
             'b' to "vghn", 'n' to "bhjm", 'm' to "njk"
         )
 
+        fun isVowel(c: Char): Boolean = c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u'
+
         fun qwertyNeighbors(c: Char): String = NEIGHBORS[c] ?: ""
 
         fun areQwertyNeighbors(a: Char, b: Char): Boolean {
             val n = NEIGHBORS[a] ?: return false
             return n.indexOf(b) >= 0
+        }
+
+        fun areQwertyNear(a: Char, b: Char): Boolean {
+            val pa = KEY_POS[a] ?: return false
+            val pb = KEY_POS[b] ?: return false
+            val dr = pa.first - pb.first
+            val dc = pa.second - pb.second
+            return (dr * dr + dc * dc) <= 4.5f
         }
     }
 }

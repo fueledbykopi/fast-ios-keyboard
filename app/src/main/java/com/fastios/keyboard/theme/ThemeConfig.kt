@@ -318,20 +318,26 @@ class ThemePrefs(context: Context) {
         get() = prefs.getString("wallpaper_path", null)
         set(value) = prefs.edit().putString("wallpaper_path", value).apply()
 
+    /** Extra bottom clearance in dp above navigation bar / minimize arrow (0..40dp) */
+    var bottomPaddingDp: Int
+        get() = prefs.getInt("bottom_padding_dp", 14).coerceIn(0, 40)
+        set(value) = prefs.edit().putInt("bottom_padding_dp", value.coerceIn(0, 40)).apply()
+
     fun currentTheme(): KeyboardTheme = ThemePresets.byId(themeId)
 
     fun keyHeightDp(): Float = when (heightLevel) {
-        1 -> 38f
-        2 -> 42f
-        3 -> 46f
-        4 -> 51f
-        else -> 56f
+        1 -> 40f
+        2 -> 44f
+        3 -> 48f
+        4 -> 53f
+        else -> 58f
     }
 
     fun toJson(): JSONObject = JSONObject()
         .put("theme_id", themeId)
         .put("key_borders", keyBorders)
         .put("height_level", heightLevel)
+        .put("bottom_padding_dp", bottomPaddingDp)
         .put("wallpaper_brightness", wallpaperBrightness)
 
     fun applyJson(obj: JSONObject?) {
@@ -339,6 +345,7 @@ class ThemePrefs(context: Context) {
         if (obj.has("theme_id")) themeId = obj.getString("theme_id")
         if (obj.has("key_borders")) keyBorders = obj.getBoolean("key_borders")
         if (obj.has("height_level")) heightLevel = obj.getInt("height_level")
+        if (obj.has("bottom_padding_dp")) bottomPaddingDp = obj.getInt("bottom_padding_dp")
         if (obj.has("wallpaper_brightness")) wallpaperBrightness = obj.getInt("wallpaper_brightness")
     }
 }

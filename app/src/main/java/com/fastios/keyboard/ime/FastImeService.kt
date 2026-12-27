@@ -163,18 +163,18 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         }
         slot.addView(kb)
 
-        // Bottom spacer that keeps the bottom key row cleanly ABOVE the Android swipe gesture pill
+        // Bottom spacer that keeps the bottom key row cleanly ABOVE the minimize arrow (⌄) & swipe gesture pill
         val spacer = View(this).apply {
             setBackgroundColor(theme.bgColor)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(16)
+                computeBottomClearancePx(0)
             )
         }
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val navBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
-            val safeBottom = maxOf(navBottom + dp(4), dp(14))
+            val safeBottom = computeBottomClearancePx(navBottom)
             if (spacer.layoutParams.height != safeBottom) {
                 spacer.layoutParams.height = safeBottom
                 spacer.requestLayout()
@@ -229,11 +229,31 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         db.close()
     }
 
+    private var lastNavInsetBottomPx: Int = 0
+
+    private fun computeBottomClearancePx(navInsetBottom: Int): Int {
+        if (navInsetBottom > 0) lastNavInsetBottomPx = navInsetBottom
+        val systemNavPx = if (lastNavInsetBottomPx > 0) {
+            lastNavInsetBottomPx
+        } else {
+            val resId = resources.getIdentifier("navigation_bar_height", "dimen", "android")
+            if (resId > 0) resources.getDimensionPixelSize(resId).coerceAtMost(dp(44)) else dp(24)
+        }
+        return systemNavPx + dp(prefs.bottomPaddingDp)
+    }
+
     private fun applyCurrentTheme() {
         val theme = prefs.currentTheme()
         rootContainer?.setBackgroundColor(theme.bgColor)
         topBar?.setBackgroundColor(theme.topBarBg)
-        bottomInsetSpacer?.setBackgroundColor(theme.bgColor)
+        bottomInsetSpacer?.let { sp ->
+            sp.setBackgroundColor(theme.bgColor)
+            val targetH = computeBottomClearancePx(lastNavInsetBottomPx)
+            if (sp.layoutParams.height != targetH) {
+                sp.layoutParams.height = targetH
+                sp.requestLayout()
+            }
+        }
         leftClipBtn?.setTextColor(theme.keyFg)
         rightSettingsBtn?.setTextColor(theme.keyFg)
         keyboardView?.applyConfig(

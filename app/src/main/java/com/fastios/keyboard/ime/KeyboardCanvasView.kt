@@ -141,9 +141,9 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
-        val padTop = dp(6f)
+        val padTop = dp(8f)
         val padBottom = dp(8f)
-        val rowGap = dp(7f)
+        val rowGap = dp(9f)
         val totalH = (padTop + padBottom + 4 * dp(keyHeightDp) + 3 * rowGap).toInt()
         setMeasuredDimension(w, totalH)
     }
@@ -158,25 +158,38 @@ class KeyboardCanvasView(context: Context) : View(context) {
         keyBoxes.clear()
         if (w <= 0 || h <= 0) return
 
-        val padH = dp(4f)
-        val padTop = dp(6f)
+        val padH = dp(3.5f)
+        val padTop = dp(8f)
         val padBottom = dp(8f)
-        val keyGapX = dp(4.5f)
-        val rowGapY = dp(7f)
+        val keyGapX = dp(5f)
+        val rowGapY = dp(9f)
         val rowH = (h - padTop - padBottom - 3 * rowGapY) / 4f
         val rows = GboardUsLayout.rows(layoutMode, shifted)
 
+        // Exact 10-column Gboard unit width so letter keys in rows 1, 2, 3 have identical width
+        val innerW = w - 2 * padH
+        val unitKeyW = (innerW - 9 * keyGapX) / 10f
+
         var y = padTop
         for ((rowIdx, row) in rows.withIndex()) {
-            val totalWeight = row.sumOf { it.weight.toDouble() }.toFloat()
-            val extraSidePad = if (layoutMode == LayoutMode.ALPHA && rowIdx == 1) w * 0.048f else 0f
-            val availW = w - 2 * padH - 2 * extraSidePad - (row.size - 1) * keyGapX
-            var x = padH + extraSidePad
-
-            for (spec in row) {
-                val kw = availW * (spec.weight / totalWeight)
-                keyBoxes.add(KeyBox(spec, RectF(x, y, x + kw, y + rowH)))
-                x += kw + keyGapX
+            val isStaggeredRow2 = (layoutMode == LayoutMode.ALPHA && rowIdx == 1)
+            if (isStaggeredRow2) {
+                // 9 keys of exact unitKeyW centered with exact half-key offset on each side
+                val rowTotalW = 9 * unitKeyW + 8 * keyGapX
+                var x = (w - rowTotalW) / 2f
+                for (spec in row) {
+                    keyBoxes.add(KeyBox(spec, RectF(x, y, x + unitKeyW, y + rowH)))
+                    x += unitKeyW + keyGapX
+                }
+            } else {
+                val totalWeight = row.sumOf { it.weight.toDouble() }.toFloat()
+                val availW = innerW - (row.size - 1) * keyGapX
+                var x = padH
+                for (spec in row) {
+                    val kw = availW * (spec.weight / totalWeight)
+                    keyBoxes.add(KeyBox(spec, RectF(x, y, x + kw, y + rowH)))
+                    x += kw + keyGapX
+                }
             }
             y += rowH + rowGapY
         }

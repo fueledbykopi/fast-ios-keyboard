@@ -17,8 +17,8 @@ data class SuggestionItem(
 /**
  * Ultra-fast bilingual (ID + EN) prediction engine:
  * - Strictly NO autocorrect and NO auto-capital
- * - Combines Text Shortcuts + Self-Learned User Words/Bigrams + mmap ID/EN Dictionary
- * - Typo-tolerant fuzzy suggestions (suggests corrections without ever auto-replacing)
+ * - Combines Text Shortcuts + Self-Learned User Words/Bigrams + 43k+ mmap ID/EN Dictionary
+ * - Always runs fuzzy typo + vowel-drop matching when typed word isn't an exact known word
  */
 class PredictionEngine(
     context: Context,
@@ -85,7 +85,7 @@ class PredictionEngine(
 
         val lower = currentWord.lowercase()
 
-        // 1. Exact or prefix match on Text Shortcuts
+        // 1. Text Shortcuts
         if (lower.isNotEmpty()) {
             val exactShortcut = shortcuts[lower]
             if (exactShortcut != null) {
@@ -116,41 +116,51 @@ class PredictionEngine(
             }
         }
 
-        // 2. Prefix completion + Typo-tolerant fuzzy suggestions when typing a word
+        // 2. Prefix completion + Vowel-drop + Typo suggestions
         if (lower.isNotEmpty()) {
             val merged = LinkedHashMap<String, Int>()
 
             // 2a. Learned user words (exact prefix)
             for ((w, freq) in userWords) {
                 if (w.lowercase().startsWith(lower) && !w.equals(currentWord, ignoreCase = true)) {
-                    merged[w] = 120_000 + freq * 500
+                    merged[w] = 140_000 + freq * 500
                 }
             }
 
-            // 2b. mmap ID + EN exact prefix matches
+            // 2b. mmap ID + EN exact prefix completions
             for (m in mmapDict.suggestPrefix(lower, limit + 2)) {
                 if (!merged.containsKey(m.word)) {
-                    merged[m.word] = 60_000 + m.score
+                    merged[m.word] = 75_000 + m.score
                 }
             }
 
-            // 2c. Typo-tolerant fuzzy suggestions (e.g. "selmat" -> "selamat", "bida" -> "bisa", "kyeboard" -> "keyboard")
-            if (lower.length >= 2 && merged.size < limit) {
-                val maxCost = if (lower.length <= 4) 2 else 4
-                // Check learned user words for typos too
+            // 2c. Typo + Vowel-drop fuzzy suggestions whenever:
+            //     - fewer than `limit` prefix hits, OR
+            //     - the typed string isn't a known word (e.g. "ktwa", "lauhf", "slmt")
+            val knownExact = mmapDict.isKnownWord(lower) || userWords.containsKey(currentWord)
+            if (lower.length >= 2 && (merged.size < limit || !knownExact)) {
+                val maxCost = if (lower.length <= 4) 5 else 7
+
+                // Check learned user words for typos / vowel-drop too
                 for ((w, freq) in userWords) {
                     val wl = w.lowercase()
                     if (wl == lower || merged.containsKey(w)) continue
-                    if (kotlin.math.abs(wl.length - lower.length) > 2) continue
-                    val dist = mmapDict.weightedDamerauDistance(lower, wl, maxCost)
-                    if (dist in 1..maxCost) {
-                        merged[w] = (50_000 + freq * 200) / (dist + 1)
+                    if (wl.length < lower.length - 2 || wl.length > lower.length + 4) continue
+                    val subCost = if (wl.length > lower.length) mmapDict.subsequenceCost(lower, wl, maxCost) else maxCost + 1
+                    val editCost = mmapDict.weightedDamerauDistance(lower, wl, minOf(maxCost, subCost - 1))
+                    val best = minOf(subCost, editCost)
+                    if (best in 1..maxCost) {
+                        merged[w] = (90_000 + freq * 400) / (best + 1)
                     }
                 }
-                // Check mmap ID + EN dictionary for typos
+
+                // Check 43k+ mmap ID + EN dictionary for typos & vowel-drops
                 for (f in mmapDict.suggestFuzzy(lower, limit + 2)) {
-                    if (!merged.containsKey(f.word)) {
-                        merged[f.word] = f.score
+                    val existing = merged[f.word]
+                    // Boost fuzzy typo match above obscure prefix completions if current word is unknown
+                    val fuzzyScore = if (!knownExact) 80_000 + f.score else f.score
+                    if (existing == null || fuzzyScore > existing) {
+                        merged[f.word] = fuzzyScore
                     }
                 }
             }
@@ -169,7 +179,7 @@ class PredictionEngine(
             return out
         }
 
-        // 3. Next-word prediction after space (learned bigrams + dictionary bigrams)
+        // 3. Next-word prediction after space
         if (!prevWord.isNullOrBlank()) {
             val prevLower = prevWord.lowercase()
             val seen = HashSet<String>()
