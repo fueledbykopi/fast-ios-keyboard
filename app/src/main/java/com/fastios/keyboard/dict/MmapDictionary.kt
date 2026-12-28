@@ -293,7 +293,7 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         }
 
         var mask = 0
-        repeat(3) {
+        repeat(4) {
             var bestC = -1
             var bestS = 2000
             for (c in 0 until 26) {
@@ -335,16 +335,26 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         val topScores = IntArray(limit) { -1 }
         var count = 0
 
+        // For 1-char prefixes, stride through huge ranges only if >2500 words, or check frequency fast
         for (idx in lo until hi) {
-            if (readWordLen(idx) == pLen) continue
-            var score = readFreq(idx)
+            val wLen = readWordLen(idx)
+            if (wLen == pLen) continue
+            val freq = readFreq(idx)
+            if (pLen == 1 && freq < 18_000) continue
+            var score = freq
+
+            // Favor natural short-to-medium completions over overly long rare words
+            val extraChars = wLen - pLen
+            if (extraChars <= 3) score += 7_000
+            else if (extraChars <= 5) score += 3_500
+
             if (preferredLang != 0 && (readLang(idx) and preferredLang) != 0) {
-                score += 9000
+                score += 8_000
             }
             val biFreq = biNextIds[idx]
-            if (biFreq != null) score += 55_000 + (biFreq / 3)
+            if (biFreq != null) score += 40_000 + (biFreq / 2)
             val triFreq = triNextIds[idx]
-            if (triFreq != null) score += 90_000 + (triFreq / 2)
+            if (triFreq != null) score += 75_000 + (triFreq / 2)
 
             if (count < limit || score > topScores[count - 1]) {
                 var pos = count - 1
@@ -410,6 +420,8 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
 
     /**
      * FKB3 hybrid typo engine with optional Exact (x, y) Spatial Touch-Coordinate scoring.
+     * Fast path uses O(log N) Consonant Skeleton + SymSpell Delete-1 indexes; only falls back to
+     * bounded high-frequency bucket scan if needed.
      */
     fun suggestSmartTypos(
         typedLower: String,
@@ -424,7 +436,7 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
             return emptyList()
         }
 
-        val candidateIds = HashSet<Int>(56)
+        val candidateIds = HashSet<Int>(64)
 
         val stretched = collapseRepeatedChars(typedLower)
         if (stretched != typedLower) {
@@ -434,16 +446,16 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
 
         val skel = consonantSkeleton(typedLower)
         if (skel.isNotEmpty()) {
-            collectHashTableMatches(skelsPos, skelCount, fnv1a64(skel), maxHits = 16, out = candidateIds)
+            collectHashTableMatches(skelsPos, skelCount, fnv1a64(skel), maxHits = 18, out = candidateIds)
         }
 
-        collectHashTableMatches(del1Pos, del1Count, fnv1a64(typedLower), maxHits = 14, out = candidateIds)
+        collectHashTableMatches(del1Pos, del1Count, fnv1a64(typedLower), maxHits = 16, out = candidateIds)
         if (typedLower.length in 3..18) {
             for (i in typedLower.indices) {
                 val d1 = typedLower.removeRange(i, i + 1)
                 val exactId = findWordId(d1)
                 if (exactId >= 0) candidateIds.add(exactId)
-                collectHashTableMatches(del1Pos, del1Count, fnv1a64(d1), maxHits = 6, out = candidateIds)
+                collectHashTableMatches(del1Pos, del1Count, fnv1a64(d1), maxHits = 8, out = candidateIds)
             }
         }
 
@@ -469,20 +481,26 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
             scoreAndInsertCandidate(wid, typedLower, stretched, validTaps, maxCost, preferredLang, biNextIds, triNextIds, limit, results)
         }
 
-        val firstChar = typedLower[0]
-        if (firstChar in 'a'..'z') {
-            val bucket = firstChar - 'a'
-            val start = bucketStart[bucket]
-            val end = bucketEnd[bucket]
-            if (start >= 0) {
-                val typedLen = typedLower.length
-                for (wid in start until end) {
-                    if (wid in candidateIds) continue
-                    val candLen = readWordLen(wid)
-                    if (candLen < typedLen - 2 || candLen > typedLen + 5) continue
-                    val freq = readFreq(wid)
-                    if (results.size >= limit && freq < 1500 && results.last().score > 20_000) continue
-                    scoreAndInsertCandidate(wid, typedLower, stretched, validTaps, maxCost, preferredLang, biNextIds, triNextIds, limit, results)
+        // Bounded fallback scan only when hash indexes did not already produce strong matches
+        val needsFallback = results.size < limit || (results.isNotEmpty() && results[0].score < 35_000)
+        if (needsFallback) {
+            val firstChar = typedLower[0]
+            if (firstChar in 'a'..'z') {
+                val bucket = firstChar - 'a'
+                val start = bucketStart[bucket]
+                val end = bucketEnd[bucket]
+                if (start >= 0) {
+                    val typedLen = typedLower.length
+                    var scanned = 0
+                    for (wid in start until end) {
+                        if (wid in candidateIds) continue
+                        val freq = readFreq(wid)
+                        if (freq < 6_000) continue
+                        val candLen = readWordLen(wid)
+                        if (candLen < typedLen - 2 || candLen > typedLen + 4) continue
+                        scoreAndInsertCandidate(wid, typedLower, stretched, validTaps, maxCost, preferredLang, biNextIds, triNextIds, limit, results)
+                        if (++scanned >= 600) break
+                    }
                 }
             }
         }
@@ -530,18 +548,18 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         if (bestCost > maxCost) return
 
         val freq = readFreq(wid)
-        var score = (freq * 14) / (bestCost * bestCost + 3)
+        var score = (freq * 10) / (bestCost * bestCost + 3)
 
         if (preferredLang != 0 && (readLang(wid) and preferredLang) != 0) {
-            score += 12_000
+            score += 9_000
         }
         val biFreq = biNextIds[wid]
         if (biFreq != null) {
-            score += 45_000 + (biFreq / 4)
+            score += 36_000 + (biFreq / 4)
         }
         val triFreq = triNextIds[wid]
         if (triFreq != null) {
-            score += 80_000 + (triFreq / 2)
+            score += 65_000 + (triFreq / 2)
         }
 
         if (results.size < limit || score > results.last().score) {

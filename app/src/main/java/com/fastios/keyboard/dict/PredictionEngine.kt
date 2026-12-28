@@ -31,17 +31,30 @@ class PredictionEngine(
     private val ioExecutor = Executors.newSingleThreadExecutor()
 
     private val userWords = ConcurrentHashMap<String, Int>()
+    private val userBigrams = ConcurrentHashMap<String, List<Pair<String, Int>>>()
+    private val userTrigrams = ConcurrentHashMap<String, List<Pair<String, Int>>>()
     private val shortcuts = ConcurrentHashMap<String, String>()
 
-    init {
-        reloadCachesAsync()
-    }
-
-    fun reloadCachesAsync() {
+    fun reloadCachesAsync(learningEnabled: Boolean = true) {
         ioExecutor.execute {
-            val loadedWords = db.loadTopUserWords(2000)
-            userWords.clear()
-            userWords.putAll(loadedWords)
+            if (learningEnabled) {
+                val loadedWords = db.loadTopUserWords(2000)
+                userWords.clear()
+                userWords.putAll(loadedWords)
+
+                val loadedBigrams = db.loadTopUserBigrams(1500)
+                userBigrams.clear()
+                userBigrams.putAll(loadedBigrams)
+
+                val loadedTrigrams = db.loadTopUserTrigrams(1500)
+                userTrigrams.clear()
+                userTrigrams.putAll(loadedTrigrams)
+            } else {
+                // Free RAM immediately when Self-Learning is disabled!
+                userWords.clear()
+                userBigrams.clear()
+                userTrigrams.clear()
+            }
 
             val loadedShortcuts = db.getAllShortcuts()
             shortcuts.clear()
@@ -82,10 +95,27 @@ class PredictionEngine(
         }
     }
 
-    fun likelyNextCharMask(currentWord: String): Int {
+    /**
+     * Returns 26-bit mask of likely next letters:
+     * - Mid-word: top 4 letters continuing `currentWord`
+     * - Right after Space (currentWord empty): first letters of top bigram/trigram next words!
+     */
+    fun likelyNextCharMask(currentWord: String, prevWord: String? = null, useContext: Boolean = true): Int {
         val lower = currentWord.lowercase()
-        if (lower.isEmpty()) return 0
-        return mmapDict.getLikelyNextCharMask(lower)
+        if (lower.isNotEmpty()) {
+            return mmapDict.getLikelyNextCharMask(lower)
+        }
+        if (useContext && !prevWord.isNullOrBlank()) {
+            val prevLower = prevWord.lowercase()
+            var mask = 0
+            for (b in mmapDict.suggestNextWords(prevLower, 4)) {
+                val first = b.word.firstOrNull()?.lowercaseChar() ?: continue
+                val c = first - 'a'
+                if (c in 0..25) mask = mask or (1 shl c)
+            }
+            return mask
+        }
+        return 0
     }
 
     private fun applyCase(typed: String, suggestion: String): String {
@@ -107,6 +137,7 @@ class PredictionEngine(
         tapPoints: List<TapPoint>? = null,
         useSpatial: Boolean = true,
         useContext: Boolean = true,
+        useLearning: Boolean = true,
         limit: Int = 4
     ): List<SuggestionItem> {
         val out = ArrayList<SuggestionItem>(limit + 1)
@@ -123,8 +154,8 @@ class PredictionEngine(
         }
 
         val lower = currentWord.lowercase()
-        val prevLower = prevWord?.lowercase()?.takeIf { it.isNotEmpty() }
-        val prev2Lower = prev2Word?.lowercase()?.takeIf { it.isNotEmpty() }
+        val prevLower = if (useContext) prevWord?.lowercase()?.takeIf { it.isNotEmpty() } else null
+        val prev2Lower = if (useContext) prev2Word?.lowercase()?.takeIf { it.isNotEmpty() } else null
 
         val preferredLang = if (useContext && prevLower != null) {
             val l = mmapDict.getWordLang(prevLower)
@@ -132,7 +163,7 @@ class PredictionEngine(
         } else 0
 
         // 1. Text Shortcuts
-        if (lower.isNotEmpty()) {
+        if (lower.isNotEmpty() && shortcuts.isNotEmpty()) {
             val exactShortcut = shortcuts[lower]
             if (exactShortcut != null) {
                 val preview = if (exactShortcut.length > 20) exactShortcut.take(20) + "…" else exactShortcut
@@ -162,54 +193,70 @@ class PredictionEngine(
             }
         }
 
-        // 2. Active Word: Contractions + Context Prefix Completion + Word Split + Spatial/SymSpell Typos
+        // 2. Active Word: Contractions + Exact Prefix Completion + Word Split + Spatial/SymSpell Typos
         if (lower.isNotEmpty()) {
-            val merged = LinkedHashMap<String, Int>()
+            val merged = LinkedHashMap<String, Int>(limit * 3)
 
-            CONTRACTIONS[lower]?.let { merged[it] = 220_000 }
+            CONTRACTIONS[lower]?.let { merged[it] = 280_000 }
 
-            for ((w, freq) in userWords) {
-                if (w.lowercase().startsWith(lower) && !w.equals(currentWord, ignoreCase = true)) {
-                    merged[w] = 160_000 + freq * 500
+            if (useLearning && userWords.isNotEmpty()) {
+                for ((w, freq) in userWords) {
+                    if (w.length > lower.length && w.startsWith(lower, ignoreCase = true)) {
+                        merged[w] = 195_000 + freq * 500
+                    }
                 }
             }
 
-            for (m in mmapDict.suggestPrefix(lower, prevLower, prev2Lower, preferredLang, useContext, limit + 3)) {
+            val prefixHits = mmapDict.suggestPrefix(lower, prevLower, prev2Lower, preferredLang, useContext, limit + 3)
+            for (m in prefixHits) {
                 val displayWord = CONTRACTIONS[m.word] ?: m.word
-                val score = 85_000 + m.score
+                // Exact prefix completion gets strong base (140,000) so real completions outrank weak typos
+                val score = 140_000 + m.score
                 val prev = merged[displayWord]
                 if (prev == null || score > prev) merged[displayWord] = score
             }
 
-            val knownExact = mmapDict.isKnownWord(lower) || userWords.containsKey(currentWord) || CONTRACTIONS.containsKey(lower)
+            val knownExact = mmapDict.isKnownWord(lower) ||
+                (useLearning && userWords.containsKey(currentWord)) ||
+                CONTRACTIONS.containsKey(lower)
 
             if (!knownExact && lower.length >= 5) {
                 mmapDict.suggestWordSplit(lower)?.let { split ->
-                    val splitScore = 95_000 + split.score
+                    val splitScore = 155_000 + split.score
                     val prev = merged[split.word]
                     if (prev == null || splitScore > prev) merged[split.word] = splitScore
                 }
             }
 
+            // Run typo engine when word is unknown or we still need more suggestions
             if (lower.length >= 2 && (merged.size < limit || !knownExact)) {
                 val maxCost = if (lower.length <= 4) 5 else 7
                 val activeTaps = if (useSpatial) tapPoints else null
 
-                for ((w, freq) in userWords) {
-                    val wl = w.lowercase()
-                    if (wl == lower || merged.containsKey(w)) continue
-                    if (wl.length < lower.length - 2 || wl.length > lower.length + 4) continue
-                    val subCost = if (wl.length > lower.length) mmapDict.subsequenceCost(lower, wl, maxCost) else maxCost + 1
-                    val editCost = mmapDict.weightedDamerauDistance(lower, wl, minOf(maxCost, subCost - 1), activeTaps)
-                    val best = minOf(subCost, editCost)
-                    if (best in 1..maxCost) {
-                        merged[w] = (100_000 + freq * 400) / (best + 1)
+                if (useLearning && userWords.isNotEmpty()) {
+                    for ((w, freq) in userWords) {
+                        val wl = w.lowercase()
+                        if (wl == lower || merged.containsKey(w)) continue
+                        if (wl.length < lower.length - 2 || wl.length > lower.length + 4) continue
+                        val subCost = if (wl.length > lower.length) mmapDict.subsequenceCost(lower, wl, maxCost) else maxCost + 1
+                        val editCost = mmapDict.weightedDamerauDistance(lower, wl, minOf(maxCost, subCost - 1), activeTaps)
+                        val best = minOf(subCost, editCost)
+                        if (best in 1..maxCost) {
+                            merged[w] = (120_000 + freq * 400) / (best + 1)
+                        }
                     }
                 }
 
+                // If NO prefix completions exist (genuine typo like "ktwa" or "lauhf"), boost typos to top;
+                // if prefix completions exist (e.g. "sela" -> "selamat"), keep typos competitive only for very strong 1-edit fixes (e.g. "sya" -> "saya")
+                val typoBase = when {
+                    !knownExact && prefixHits.isEmpty() -> 150_000
+                    !knownExact -> 82_000
+                    else -> 25_000
+                }
                 for (f in mmapDict.suggestSmartTypos(lower, prevLower, prev2Lower, preferredLang, activeTaps, useContext, limit + 3)) {
                     val displayWord = CONTRACTIONS[f.word] ?: f.word
-                    val typoScore = if (!knownExact) 95_000 + f.score else f.score
+                    val typoScore = typoBase + f.score
                     val existing = merged[displayWord]
                     if (existing == null || typoScore > existing) merged[displayWord] = typoScore
                 }
@@ -230,15 +277,20 @@ class PredictionEngine(
             return out
         }
 
-        // 3. Next-Word Prediction after Space (Backoff: User Trigram -> FKB3 Trigram -> User Bigram -> FKB3 Bigram -> Fallback)
+        // 3. Next-Word Prediction after Space (Zero-SQLite! Uses in-memory cache + mmap FKB3)
         if (useContext && prevLower != null) {
-            val seen = HashSet<String>()
+            val seen = HashSet<String>(limit * 2)
 
             if (prev2Lower != null) {
-                for ((w3, _) in db.getUserTrigrams(prev2Lower, prevLower, limit)) {
-                    if (out.size >= limit) break
-                    if (seen.add(w3.lowercase())) {
-                        out.add(SuggestionItem(w3, "$w3 ", false))
+                if (useLearning) {
+                    val uTri = userTrigrams["$prev2Lower $prevLower"]
+                    if (uTri != null) {
+                        for ((w3, _) in uTri) {
+                            if (out.size >= limit) break
+                            if (seen.add(w3.lowercase())) {
+                                out.add(SuggestionItem(w3, "$w3 ", false))
+                            }
+                        }
                     }
                 }
                 for (t in mmapDict.suggestTrigrams(prev2Lower, prevLower, limit)) {
@@ -250,10 +302,15 @@ class PredictionEngine(
                 }
             }
 
-            for ((nextW, _) in db.getUserBigrams(prevLower, limit)) {
-                if (out.size >= limit) break
-                if (seen.add(nextW.lowercase())) {
-                    out.add(SuggestionItem(nextW, "$nextW ", false))
+            if (useLearning) {
+                val uBi = userBigrams[prevLower]
+                if (uBi != null) {
+                    for ((nextW, _) in uBi) {
+                        if (out.size >= limit) break
+                        if (seen.add(nextW.lowercase())) {
+                            out.add(SuggestionItem(nextW, "$nextW ", false))
+                        }
+                    }
                 }
             }
 
@@ -466,8 +523,9 @@ class PredictionEngine(
     companion object {
         private val CONTRACTIONS = mapOf(
             "dont" to "don't", "cant" to "can't", "wont" to "won't",
-            "im" to "I'm", "ive" to "I've", "id" to "I'd",
-            "youre" to "you're", "youve" to "you've", "theyre" to "they're",
+            "im" to "I'm", "ive" to "I've", "id" to "I'd", "ill" to "I'll",
+            "youre" to "you're", "youve" to "you've", "youll" to "you'll",
+            "weve" to "we've", "theyre" to "they're", "lets" to "let's",
             "thats" to "that's", "whats" to "what's", "whos" to "who's",
             "heres" to "here's", "theres" to "there's",
             "didnt" to "didn't", "doesnt" to "doesn't",

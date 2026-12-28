@@ -200,6 +200,36 @@ class FastKeyboardDb(context: Context) :
         return out
     }
 
+    fun loadTopUserBigrams(limit: Int = 1500): Map<String, List<Pair<String, Int>>> {
+        val out = HashMap<String, ArrayList<Pair<String, Int>>>()
+        readableDatabase.rawQuery(
+            "SELECT prev_word, next_word, freq FROM user_bigrams ORDER BY freq DESC, updated_at DESC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val p = c.getString(0)
+                val list = out.getOrPut(p) { ArrayList(4) }
+                if (list.size < 6) list.add(c.getString(1) to c.getInt(2))
+            }
+        }
+        return out
+    }
+
+    fun loadTopUserTrigrams(limit: Int = 1500): Map<String, List<Pair<String, Int>>> {
+        val out = HashMap<String, ArrayList<Pair<String, Int>>>()
+        readableDatabase.rawQuery(
+            "SELECT w1, w2, w3, freq FROM user_trigrams ORDER BY freq DESC, updated_at DESC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val key = "${c.getString(0)} ${c.getString(1)}"
+                val list = out.getOrPut(key) { ArrayList(4) }
+                if (list.size < 6) list.add(c.getString(2) to c.getInt(3))
+            }
+        }
+        return out
+    }
+
     fun forgetUserWord(word: String) {
         val clean = word.trim()
         if (clean.isEmpty()) return

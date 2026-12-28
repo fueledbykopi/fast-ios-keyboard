@@ -48,6 +48,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private var keyBorders: Boolean = true
     private var keyHeightDp: Float = 48f
     private var enableDynamicHitbox: Boolean = true
+    private var enableSpatialDecoder: Boolean = true
     private var enableCapsLockHold: Boolean = true
 
     private var layoutMode: LayoutMode = LayoutMode.ALPHA
@@ -123,21 +124,27 @@ class KeyboardCanvasView(context: Context) : View(context) {
         borders: Boolean,
         heightDp: Float,
         dynamicHitbox: Boolean,
+        spatialDecoder: Boolean,
         capsLockHold: Boolean
     ) {
         val geomChanged = abs(keyHeightDp - heightDp) > 0.1f || layoutStyle != style
+        val visualChanged = theme != newTheme || keyBorders != borders || geomChanged
         theme = newTheme
         layoutStyle = style
         keyBorders = borders
         keyHeightDp = heightDp
         enableDynamicHitbox = dynamicHitbox
+        enableSpatialDecoder = spatialDecoder
         enableCapsLockHold = capsLockHold
+        if (!dynamicHitbox) likelyNextCharMask = 0
 
         if (geomChanged && width > 0 && height > 0) {
             buildKeyGeometry(width, height)
         }
-        invalidateCache()
-        if (geomChanged) requestLayout() else invalidate()
+        if (visualChanged) {
+            invalidateCache()
+            if (geomChanged) requestLayout() else invalidate()
+        }
     }
 
     fun onOrientationChanged() {
@@ -259,11 +266,12 @@ class KeyboardCanvasView(context: Context) : View(context) {
     }
 
     private fun toTapPoint(x: Float, y: Float): TapPoint? {
-        if (layoutMode != LayoutMode.ALPHA || alphaUnitW <= 0f || alphaRowHeight <= 0f) return null
-        val row = (y - alphaGridTop) / (alphaRowHeight + alphaRowGap)
-        val col = (x - alphaLeftPad) / (alphaUnitW + alphaKeyGapX)
-        if (row < -0.5f || row > 3.2f) return null
-        return TapPoint(row.coerceIn(0f, 2.5f), col.coerceIn(0f, 9.5f))
+        if (!enableSpatialDecoder || layoutMode != LayoutMode.ALPHA || alphaUnitW <= 0f || alphaRowHeight <= 0f) return null
+        // Subtract 0.5 so tapping the exact center of 'q' maps to (row=0.0, col=0.0), matching MmapDictionary.KEY_POS
+        val row = (y - alphaGridTop) / (alphaRowHeight + alphaRowGap) - 0.5f
+        val col = (x - alphaLeftPad) / (alphaUnitW + alphaKeyGapX) - 0.5f
+        if (row < -0.6f || row > 2.7f) return null
+        return TapPoint(row.coerceIn(-0.4f, 2.5f), col.coerceIn(-0.4f, 9.4f))
     }
 
     private fun ensureStaticCache(w: Int, h: Int) {
@@ -406,8 +414,8 @@ class KeyboardCanvasView(context: Context) : View(context) {
         if (enableDynamicHitbox && layoutMode == LayoutMode.ALPHA && likelyNextCharMask != 0 &&
             (directHit == null || (directHit.spec.type == KeyType.CHAR && !directHit.spec.isNumberRow))
         ) {
-            val edgeMarginX = dp(9f)
-            val edgeMarginY = dp(8f)
+            val edgeMarginX = dp(10f)
+            val edgeMarginY = dp(10f)
             val isNearEdge = directHit == null ||
                 x < directHit.rect.left + edgeMarginX ||
                 x > directHit.rect.right - edgeMarginX ||
@@ -425,7 +433,8 @@ class KeyboardCanvasView(context: Context) : View(context) {
                     if (box.spec.type == KeyType.CHAR && box.spec.output.length == 1) {
                         val c = box.spec.output[0].lowercaseChar() - 'a'
                         if (c in 0..25 && (likelyNextCharMask and (1 shl c)) != 0) {
-                            distSq *= 0.56f
+                            // 0.28f shifts effective border by ~4-5dp into neighbor key for off-center slips
+                            distSq *= 0.28f
                         }
                     }
                     if (distSq < bestScore) {
