@@ -8,6 +8,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.recyclerview.widget.GridLayoutManager
@@ -20,23 +21,201 @@ import com.fastios.keyboard.data.FastKeyboardDb
 import com.fastios.keyboard.theme.KeyboardTheme
 
 /**
- * Lazy-built Clipboard & Emoji panels with REAL inline keyboard search.
- * Because an Android IME cannot type into an EditText inside its own window,
- * tapping the search bar switches into Inline Search Mode where KeyboardCanvasView
- * stays visible below and routes keystrokes directly to the search bar above it.
+ * Unified Utility Drawer opened from the ☺ button:
+ * Header: [ ← ]  [ ☺ Emoji | 📋 Clipboard ]  [ ⚙ ]
+ * - Emoji tab: 1,852 Unicode CLDR ID+EN emojis with 10 category tabs, Recent tracking & Inline Search
+ * - Clipboard tab: Pinned & Recent history with Inline Search
+ * - Settings icon: jumps straight to SettingsActivity
  */
 class PanelsController(
     private val context: Context,
     private val db: FastKeyboardDb,
+    private val emojiRepo: EmojiRepository,
     private val onCommitText: (String) -> Unit,
+    private val onEmojiPicked: (String) -> Unit,
     private val onClosePanel: () -> Unit,
+    private val onOpenSettings: () -> Unit,
+    private val onSwitchDrawerTab: (openClipboard: Boolean) -> Unit,
     private val onStartInlineSearch: (isEmoji: Boolean) -> Unit
 ) {
 
     private val density = context.resources.displayMetrics.density
     private fun dp(v: Int): Int = (v * density).toInt()
+    private var lastEmojiCat: Int = 1
 
-    // ---------- FULL CLIPBOARD PANEL ----------
+    private fun buildUnifiedHeader(theme: KeyboardTheme, isClipboardTab: Boolean): LinearLayout {
+        val header = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setBackgroundColor(theme.topBarBg)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val backBtn = makePillButton("←", theme.actionKeyBg, theme.actionKeyFg) { onClosePanel() }
+
+        // Segmented pill switcher: [ ☺ Emoji | 📋 Clipboard ]
+        val segWrap = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            background = GradientDrawable().apply {
+                setColor(theme.actionKeyBg)
+                cornerRadius = dp(9).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(6)
+                marginEnd = dp(6)
+            }
+        }
+
+        val tabEmoji = TextView(context).apply {
+            text = "☺ Emoji"
+            gravity = Gravity.CENTER
+            setTextColor(theme.keyFg)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            paint.isFakeBoldText = !isClipboardTab
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = GradientDrawable().apply {
+                setColor(if (!isClipboardTab) theme.keyBg else Color.TRANSPARENT)
+                cornerRadius = dp(7).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { if (isClipboardTab) onSwitchDrawerTab(false) }
+        }
+
+        val tabClip = TextView(context).apply {
+            text = "📋 Clipboard"
+            gravity = Gravity.CENTER
+            setTextColor(theme.keyFg)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            paint.isFakeBoldText = isClipboardTab
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = GradientDrawable().apply {
+                setColor(if (isClipboardTab) theme.keyBg else Color.TRANSPARENT)
+                cornerRadius = dp(7).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { if (!isClipboardTab) onSwitchDrawerTab(true) }
+        }
+
+        segWrap.addView(tabEmoji)
+        segWrap.addView(tabClip)
+
+        val settingsBtn = makePillButton("⚙", theme.actionKeyBg, theme.actionKeyFg) { onOpenSettings() }
+
+        header.addView(backBtn)
+        header.addView(segWrap)
+        header.addView(settingsBtn)
+        return header
+    }
+
+    // ---------- UNIFIED DRAWER: EMOJI TAB ----------
+
+    fun buildEmojiPanel(theme: KeyboardTheme, heightPx: Int): View {
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                heightPx
+            )
+            setBackgroundColor(theme.bgColor)
+        }
+
+        root.addView(buildUnifiedHeader(theme, isClipboardTab = false))
+
+        val body = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(5), dp(8), dp(4))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+
+        // Inline search trigger
+        val searchTrigger = TextView(context).apply {
+            text = "🔍 Cari 1.850+ emoji (ketawa, api, kopi, love...)"
+            setTextColor(theme.keyFg)
+            alpha = 0.85f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            background = GradientDrawable().apply {
+                setColor(theme.keyBg)
+                cornerRadius = dp(8).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(5) }
+            setOnClickListener { onStartInlineSearch(true) }
+        }
+        body.addView(searchTrigger)
+
+        // Category icon strip
+        val catScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(4) }
+        }
+        val catRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        catScroll.addView(catRow)
+        body.addView(catScroll)
+
+        val recycler = RecyclerView(context).apply {
+            layoutManager = GridLayoutManager(context, 7)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        val adapter = EmojiAdapter { emoji -> onEmojiPicked(emoji) }
+        recycler.adapter = adapter
+
+        val catViews = HashMap<Int, TextView>()
+        fun selectCategory(catId: Int) {
+            lastEmojiCat = catId
+            for ((id, tv) in catViews) {
+                tv.background = GradientDrawable().apply {
+                    setColor(if (id == catId) theme.keyBg else Color.TRANSPARENT)
+                    cornerRadius = dp(7).toFloat()
+                }
+            }
+            val recents = if (catId == 0) db.getRecentEmojis(35) else emptyList()
+            adapter.submit(emojiRepo.byCategory(catId, recents))
+            recycler.scrollToPosition(0)
+        }
+
+        for (cat in emojiRepo.categories) {
+            val btn = TextView(context).apply {
+                text = cat.icon
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(2) }
+                setOnClickListener { selectCategory(cat.id) }
+            }
+            catViews[cat.id] = btn
+            catRow.addView(btn)
+        }
+
+        selectCategory(lastEmojiCat)
+        body.addView(recycler)
+        root.addView(body)
+        return root
+    }
+
+    // ---------- UNIFIED DRAWER: CLIPBOARD TAB ----------
 
     fun buildClipboardPanel(theme: KeyboardTheme, heightPx: Int): View {
         val root = LinearLayout(context).apply {
@@ -45,44 +224,48 @@ class PanelsController(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 heightPx
             )
-            setPadding(dp(8), dp(6), dp(8), dp(6))
             setBackgroundColor(theme.bgColor)
         }
 
-        val header = LinearLayout(context).apply {
+        root.addView(buildUnifiedHeader(theme, isClipboardTab = true))
+
+        val body = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(5), dp(8), dp(4))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+
+        val toolRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            )
+            ).apply { bottomMargin = dp(6) }
         }
 
-        val backBtn = makePillButton("← Keys", theme.actionKeyBg, theme.actionKeyFg) { onClosePanel() }
         val searchTrigger = TextView(context).apply {
             text = "🔍 Cari teks clipboard..."
             setTextColor(theme.keyFg)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            setPadding(dp(10), dp(7), dp(10), dp(7))
+            alpha = 0.85f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             background = GradientDrawable().apply {
                 setColor(theme.keyBg)
                 cornerRadius = dp(8).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(6)
                 marginEnd = dp(6)
             }
             setOnClickListener { onStartInlineSearch(false) }
         }
         val clearBtn = makePillButton("Clear", theme.actionKeyBg, theme.actionKeyFg) {
             db.clearUnpinnedClipboard()
-            onClosePanel()
+            onSwitchDrawerTab(true)
         }
-
-        header.addView(backBtn)
-        header.addView(searchTrigger)
-        header.addView(clearBtn)
-        root.addView(header)
+        toolRow.addView(searchTrigger)
+        toolRow.addView(clearBtn)
+        body.addView(toolRow)
 
         val emptyHint = TextView(context).apply {
             text = "Belum ada teks di clipboard. Copy teks apa saja atau tambah di Settings."
@@ -93,15 +276,11 @@ class PanelsController(
             setPadding(dp(16), dp(24), dp(16), dp(24))
             visibility = View.GONE
         }
-        root.addView(emptyHint)
+        body.addView(emptyHint)
 
         val recycler = RecyclerView(context).apply {
             layoutManager = LinearLayoutManager(context)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            ).apply { topMargin = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
 
         lateinit var adapter: ClipboardAdapter
@@ -129,67 +308,8 @@ class PanelsController(
         recycler.adapter = adapter
         reload()
 
-        root.addView(recycler)
-        return root
-    }
-
-    // ---------- FULL EMOJI PANEL ----------
-
-    fun buildEmojiPanel(theme: KeyboardTheme, heightPx: Int): View {
-        val root = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                heightPx
-            )
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            setBackgroundColor(theme.bgColor)
-        }
-
-        val topRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(6) }
-        }
-
-        val backBtn = makePillButton("← Keys", theme.actionKeyBg, theme.actionKeyFg) { onClosePanel() }
-        val searchTrigger = TextView(context).apply {
-            text = "🔍 Ketuk untuk cari emoji (ketawa, api, love...)"
-            setTextColor(theme.keyFg)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            setPadding(dp(10), dp(7), dp(10), dp(7))
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            background = GradientDrawable().apply {
-                setColor(theme.keyBg)
-                cornerRadius = dp(8).toFloat()
-            }
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(6)
-            }
-            setOnClickListener { onStartInlineSearch(true) }
-        }
-
-        topRow.addView(backBtn)
-        topRow.addView(searchTrigger)
-        root.addView(topRow)
-
-        val recycler = RecyclerView(context).apply {
-            layoutManager = GridLayoutManager(context, 7)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
-        }
-        val adapter = EmojiAdapter { emoji -> onCommitText(emoji) }
-        recycler.adapter = adapter
-        adapter.submit(EmojiRepository.all)
-
-        root.addView(recycler)
+        body.addView(recycler)
+        root.addView(body)
         return root
     }
 
@@ -202,7 +322,7 @@ class PanelsController(
         private val isEmoji: Boolean,
         private val theme: KeyboardTheme
     ) {
-        private val emojiAdapter = if (isEmoji) EmojiHorizontalAdapter { emoji -> onCommitText(emoji) } else null
+        private val emojiAdapter = if (isEmoji) EmojiHorizontalAdapter { emoji -> onEmojiPicked(emoji) } else null
         private val clipAdapter = if (!isEmoji) {
             ClipboardAdapter(
                 theme = theme,
@@ -244,7 +364,7 @@ class PanelsController(
             }
 
             if (isEmoji) {
-                emojiAdapter?.submit(EmojiRepository.search(query))
+                emojiAdapter?.submit(emojiRepo.search(query, 60))
             } else {
                 clipAdapter?.submit(db.getClipboardItems(query, 30))
             }
@@ -267,7 +387,6 @@ class PanelsController(
             )
         }
 
-        // Top search bar row
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -316,11 +435,11 @@ class PanelsController(
         return TextView(context).apply {
             this.text = text
             setTextColor(fg)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setPadding(dp(10), dp(6), dp(10), dp(6))
             background = GradientDrawable().apply {
                 setColor(bg)
-                cornerRadius = dp(7).toFloat()
+                cornerRadius = dp(8).toFloat()
             }
             setOnClickListener { onClick() }
         }

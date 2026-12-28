@@ -9,14 +9,16 @@ import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
 import kotlin.math.abs
 
+/** Normalized keyboard tap coordinate in QWERTY grid units (row 0..2, col 0..9). */
+data class TapPoint(val row: Float, val col: Float)
+
 /**
- * FKB2 Zero-heap-copy memory-mapped binary dictionary:
- * - O(log N) exact prefix completion + 26-bit Dynamic Hit-Box next-char bitmask
- * - O(log S) Consonant Skeleton lookup ("ktwa" -> "ketawa", "slmt" -> "selamat", "bngt" -> "banget")
- * - O(log D) SymSpell Delete-1 lookup (handles any 1-edit typo including 1st-letter typos in < 0.2 ms)
- * - Stretch/double-letter normalizer ("ketawwaa" -> "ketawa", "laaaugh" -> "laugh")
- * - 2D QWERTY spatial + transposition+neighbor reranking ("lauhf" -> "laugh")
- * - Context Bigram boost + Language-Lock (ID vs EN)
+ * FKB3 Zero-heap-copy memory-mapped binary dictionary:
+ * - O(log N) context-aware prefix completion (boosted by Bigram + Trigram)
+ * - O(log M) Bigram & O(log T) Trigram (2-word context) lookup
+ * - O(log S) Consonant Skeleton + O(log D) SymSpell Delete-1 lookup
+ * - Exact (x, y) Spatial Touch-Coordinate scoring + 2D QWERTY Damerau-Levenshtein
+ * - Missing-space word split + 26-bit Dynamic Hit-Box mask
  */
 class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : Closeable {
 
@@ -27,6 +29,7 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
 
     private var wordCount: Int = 0
     private var bigramCount: Int = 0
+    private var trigramCount: Int = 0
     private var skelCount: Int = 0
     private var del1Count: Int = 0
 
@@ -34,6 +37,7 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
     private var wordFreqsPos: Int = 32
     private var wordLangsPos: Int = 32
     private var bigramsPos: Int = 32
+    private var trigramsPos: Int = 32
     private var skelsPos: Int = 32
     private var del1Pos: Int = 32
     private var stringPoolPos: Int = 32
@@ -41,7 +45,6 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
     private val bucketStart = IntArray(26) { -1 }
     private val bucketEnd = IntArray(26) { -1 }
 
-    // Reusable scratch buffers to keep allocations near zero
     private val scratch = ByteArray(64)
     private val dpPrev2 = IntArray(52)
     private val dpPrev1 = IntArray(52)
@@ -62,18 +65,20 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
             val m1 = mapped.get(1).toInt().toChar()
             val m2 = mapped.get(2).toInt().toChar()
             val m3 = mapped.get(3).toInt().toChar()
-            if (m0 == 'F' && m1 == 'K' && m2 == 'B' && m3 == '2') {
+            if (m0 == 'F' && m1 == 'K' && m2 == 'B' && m3 == '3') {
                 wordCount = mapped.getInt(4)
                 bigramCount = mapped.getInt(8)
-                skelCount = mapped.getInt(12)
-                del1Count = mapped.getInt(16)
-                stringPoolPos = mapped.getInt(20)
+                trigramCount = mapped.getInt(12)
+                skelCount = mapped.getInt(16)
+                del1Count = mapped.getInt(20)
+                stringPoolPos = mapped.getInt(24)
 
                 wordOffsetsPos = 32
                 wordFreqsPos = wordOffsetsPos + wordCount * 4
                 wordLangsPos = wordFreqsPos + wordCount * 2
                 bigramsPos = wordLangsPos + wordCount
-                skelsPos = bigramsPos + bigramCount * 10
+                trigramsPos = bigramsPos + bigramCount * 10
+                skelsPos = trigramsPos + trigramCount * 14
                 del1Pos = skelsPos + skelCount * 12
 
                 buffer = mapped
@@ -189,9 +194,56 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
 
     fun isKnownWord(wordLower: String): Boolean = findWordId(wordLower) >= 0
 
+    fun getWordFreq(wordLower: String): Int {
+        val id = findWordId(wordLower)
+        return if (id >= 0) readFreq(id) else 0
+    }
+
     fun getWordLang(wordLower: String): Int {
         val id = findWordId(wordLower)
         return if (id >= 0) readLang(id) else 0
+    }
+
+    fun getBigramFreq(w1Lower: String, w2Lower: String): Int {
+        val id1 = findWordId(w1Lower)
+        if (id1 < 0) return 0
+        val id2 = findWordId(w2Lower)
+        if (id2 < 0) return 0
+        val buf = buffer ?: return 0
+        var lo = 0
+        var hi = bigramCount
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (buf.getInt(bigramsPos + mid * 10) < id1) lo = mid + 1 else hi = mid
+        }
+        var idx = lo
+        while (idx < bigramCount) {
+            val pos = bigramsPos + idx * 10
+            if (buf.getInt(pos) != id1) break
+            if (buf.getInt(pos + 4) == id2) return buf.getShort(pos + 8).toInt() and 0xFFFF
+            idx++
+        }
+        return 0
+    }
+
+    fun getTrigramFreq(w1Lower: String, w2Lower: String, w3Lower: String): Int {
+        if (trigramCount == 0) return 0
+        val id1 = findWordId(w1Lower)
+        if (id1 < 0) return 0
+        val id2 = findWordId(w2Lower)
+        if (id2 < 0) return 0
+        val id3 = findWordId(w3Lower)
+        if (id3 < 0) return 0
+        val buf = buffer ?: return 0
+        val lo = trigramLowerBound(buf, id1, id2)
+        var idx = lo
+        while (idx < trigramCount) {
+            val pos = trigramsPos + idx * 14
+            if (buf.getInt(pos) != id1 || buf.getInt(pos + 4) != id2) break
+            if (buf.getInt(pos + 8) == id3) return buf.getShort(pos + 12).toInt() and 0xFFFF
+            idx++
+        }
+        return 0
     }
 
     private fun prefixLowerBound(prefixBytes: ByteArray): Int {
@@ -214,9 +266,6 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         return lo
     }
 
-    /**
-     * Returns a 26-bit mask of the most likely next characters ('a'..'z') for Dynamic Hit-Box.
-     */
     fun getLikelyNextCharMask(prefixLower: String): Int {
         val buf = buffer ?: return 0
         if (wordCount == 0 || prefixLower.isEmpty()) return 0
@@ -258,16 +307,13 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         return mask
     }
 
-    /**
-     * Context-aware full-range prefix completion:
-     * - Scans the entire [lo, hi) prefix range reading only 2-byte freq + 1-byte lang
-     * - Boosts words that match a known bigram following `prevWordLower` (e.g. "terima k" -> "kasih", "thank y" -> "you")
-     */
     fun suggestPrefix(
         prefixLower: String,
         prevWordLower: String? = null,
+        prev2WordLower: String? = null,
         preferredLang: Int = 0,
-        limit: Int = 5
+        useContext: Boolean = true,
+        limit: Int = 6
     ): List<ScoredWord> {
         if (buffer == null || wordCount == 0 || prefixLower.isEmpty()) return emptyList()
         val prefixBytes = prefixLower.toByteArray(StandardCharsets.UTF_8)
@@ -275,9 +321,13 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         val hi = prefixUpperBound(lo, prefixBytes)
         if (lo >= hi) return emptyList()
 
-        val contextNextIds = HashMap<Int, Int>()
-        if (!prevWordLower.isNullOrBlank()) {
-            collectBigramNextIds(prevWordLower, contextNextIds)
+        val biNextIds = HashMap<Int, Int>()
+        val triNextIds = HashMap<Int, Int>()
+        if (useContext && !prevWordLower.isNullOrBlank()) {
+            collectBigramNextIds(prevWordLower, biNextIds)
+            if (!prev2WordLower.isNullOrBlank()) {
+                collectTrigramNextIds(prev2WordLower, prevWordLower, triNextIds)
+            }
         }
 
         val pLen = prefixBytes.size
@@ -291,10 +341,11 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
             if (preferredLang != 0 && (readLang(idx) and preferredLang) != 0) {
                 score += 9000
             }
-            val biFreq = contextNextIds[idx]
-            if (biFreq != null) {
-                score += 55_000 + (biFreq / 3)
-            }
+            val biFreq = biNextIds[idx]
+            if (biFreq != null) score += 55_000 + (biFreq / 3)
+            val triFreq = triNextIds[idx]
+            if (triFreq != null) score += 90_000 + (triFreq / 2)
+
             if (count < limit || score > topScores[count - 1]) {
                 var pos = count - 1
                 while (pos >= 0 && topScores[pos] < score) {
@@ -320,10 +371,6 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         return results
     }
 
-    /**
-     * Missing-space word splitter (O(L log N), < 0.1 ms):
-     * Detects accidentally joined words like "mautanya" -> "mau tanya", "gakbisa" -> "gak bisa", "thankyou" -> "thank you".
-     */
     fun suggestWordSplit(typedLower: String): ScoredWord? {
         if (buffer == null || wordCount == 0 || typedLower.length < 5 || typedLower.length > 24) return null
         var bestPhrase: String? = null
@@ -342,7 +389,6 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
             val rightFreq = readFreq(rightId)
             if (rightFreq < 18_000) continue
 
-            // Check if (left, right) is a known bigram for massive confidence boost
             val nextMap = HashMap<Int, Int>()
             collectBigramNextIds(left, nextMap)
             val biFreq = nextMap[rightId]
@@ -363,43 +409,35 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
     }
 
     /**
-     * Ultra-fast hybrid typo & abbreviation engine (FKB2):
-     * 1. Stretch normalizer ("ketawwaa" -> "ketawa", "laaaugh" -> "laugh")
-     * 2. O(log S) Consonant Skeleton lookup ("ktwa" -> "ketawa", "slmt" -> "selamat")
-     * 3. O(log D) SymSpell Delete-1 lookup (handles any 1-edit typo including 1st-letter typos)
-     * 4. 2D QWERTY bucket fuzzy scan ("lauhf" -> "laugh", "kyebo" -> "keyboard")
-     * 5. Context Bigram reranking + Language-Lock boost
+     * FKB3 hybrid typo engine with optional Exact (x, y) Spatial Touch-Coordinate scoring.
      */
     fun suggestSmartTypos(
         typedLower: String,
         prevWordLower: String?,
+        prev2WordLower: String?,
         preferredLang: Int,
-        limit: Int = 4
+        tapPoints: List<TapPoint>? = null,
+        useContext: Boolean = true,
+        limit: Int = 6
     ): List<ScoredWord> {
         if (buffer == null || wordCount == 0 || typedLower.length < 2 || typedLower.length > 26) {
             return emptyList()
         }
 
-        // Map wordId -> best edit cost found
-        val candidateIds = HashSet<Int>(48)
+        val candidateIds = HashSet<Int>(56)
 
-        // 1. Stretch/double-letter normalization ("ketawwaa" -> "ketawa")
         val stretched = collapseRepeatedChars(typedLower)
         if (stretched != typedLower) {
             val id = findWordId(stretched)
             if (id >= 0) candidateIds.add(id)
         }
 
-        // 2. O(log S) Consonant Skeleton index ("ktwa" -> "ktw" -> "ketawa")
         val skel = consonantSkeleton(typedLower)
         if (skel.isNotEmpty()) {
-            collectHashTableMatches(skelsPos, skelCount, fnv1a64(skel), maxHits = 14, out = candidateIds)
+            collectHashTableMatches(skelsPos, skelCount, fnv1a64(skel), maxHits = 16, out = candidateIds)
         }
 
-        // 3. O(log D) SymSpell Delete-1 index
-        // 3a. Missing-letter typos (typed is already a delete-1 of target, e.g. "elamat" -> "selamat")
-        collectHashTableMatches(del1Pos, del1Count, fnv1a64(typedLower), maxHits = 12, out = candidateIds)
-        // 3b. Extra-letter / wrong-letter / transposition typos (delete 1 char from typed)
+        collectHashTableMatches(del1Pos, del1Count, fnv1a64(typedLower), maxHits = 14, out = candidateIds)
         if (typedLower.length in 3..18) {
             for (i in typedLower.indices) {
                 val d1 = typedLower.removeRange(i, i + 1)
@@ -409,12 +447,16 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
             }
         }
 
-        // 4. Context bigram set for prevWord so context-matching typo candidates jump to #1
-        val contextNextIds = HashMap<Int, Int>()
-        if (!prevWordLower.isNullOrBlank()) {
-            collectBigramNextIds(prevWordLower, contextNextIds)
+        val biNextIds = HashMap<Int, Int>()
+        val triNextIds = HashMap<Int, Int>()
+        if (useContext && !prevWordLower.isNullOrBlank()) {
+            collectBigramNextIds(prevWordLower, biNextIds)
+            if (!prev2WordLower.isNullOrBlank()) {
+                collectTrigramNextIds(prev2WordLower, prevWordLower, triNextIds)
+            }
         }
 
+        val validTaps = if (tapPoints != null && tapPoints.size == typedLower.length) tapPoints else null
         val maxCost = when {
             typedLower.length <= 3 -> 4
             typedLower.length <= 5 -> 6
@@ -423,12 +465,10 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
 
         val results = ArrayList<ScoredWord>(limit + 1)
 
-        // Score all fast-index candidates first
         for (wid in candidateIds) {
-            scoreAndInsertCandidate(wid, typedLower, stretched, maxCost, preferredLang, contextNextIds, limit, results)
+            scoreAndInsertCandidate(wid, typedLower, stretched, validTaps, maxCost, preferredLang, biNextIds, triNextIds, limit, results)
         }
 
-        // 5. Fallback / supplement with primary letter bucket scan (catches "lauhf" -> "laugh" & fuzzy prefix "kyebo" -> "keyboard")
         val firstChar = typedLower[0]
         if (firstChar in 'a'..'z') {
             val bucket = firstChar - 'a'
@@ -442,7 +482,7 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
                     if (candLen < typedLen - 2 || candLen > typedLen + 5) continue
                     val freq = readFreq(wid)
                     if (results.size >= limit && freq < 1500 && results.last().score > 20_000) continue
-                    scoreAndInsertCandidate(wid, typedLower, stretched, maxCost, preferredLang, contextNextIds, limit, results)
+                    scoreAndInsertCandidate(wid, typedLower, stretched, validTaps, maxCost, preferredLang, biNextIds, triNextIds, limit, results)
                 }
             }
         }
@@ -454,9 +494,11 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         wid: Int,
         typedLower: String,
         stretched: String,
+        tapPoints: List<TapPoint>?,
         maxCost: Int,
         preferredLang: Int,
-        contextNextIds: Map<Int, Int>,
+        biNextIds: Map<Int, Int>,
+        triNextIds: Map<Int, Int>,
         limit: Int,
         results: ArrayList<ScoredWord>
     ) {
@@ -465,26 +507,20 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
 
         var bestCost = maxCost + 1
 
-        // Exact match after stretch normalization (e.g. "ketawwa" -> "ketawa")
-        if (cand == stretched) {
-            bestCost = 1
-        }
+        if (cand == stretched) bestCost = 1
 
-        // Subsequence / vowel-drop cost ("ktwa" -> "ketawa" = cost 2)
         if (cand.length > typedLower.length && cand.length <= typedLower.length + 4) {
             val sc = subsequenceCost(typedLower, cand, bestCost - 1)
             if (sc < bestCost) bestCost = sc
         }
 
-        // 2D QWERTY Damerau-Levenshtein ("lauhf" -> "laugh" = cost 3)
         if (abs(cand.length - typedLower.length) <= 2) {
-            val ec = weightedDamerauDistance(typedLower, cand, bestCost - 1)
+            val ec = weightedDamerauDistance(typedLower, cand, bestCost - 1, tapPoints)
             if (ec < bestCost) bestCost = ec
         }
 
-        // Fuzzy prefix completion ("kyebo" -> "keyboard")
         if (typedLower.length >= 4 && cand.length > typedLower.length && cand.length <= typedLower.length + 5) {
-            val pd = weightedDamerauDistance(typedLower, cand.substring(0, typedLower.length), minOf(3, bestCost - 2))
+            val pd = weightedDamerauDistance(typedLower, cand.substring(0, typedLower.length), minOf(3, bestCost - 2), tapPoints)
             if (pd <= 3) {
                 val cc = pd + 2
                 if (cc < bestCost) bestCost = cc
@@ -496,15 +532,16 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         val freq = readFreq(wid)
         var score = (freq * 14) / (bestCost * bestCost + 3)
 
-        // Language-Lock boost (keep Indonesian typos suggesting Indonesian, English suggesting English)
         if (preferredLang != 0 && (readLang(wid) and preferredLang) != 0) {
             score += 12_000
         }
-
-        // Context Bigram boost (e.g. "mau mkn" -> "mau makan", "jangan ktwa" -> "jangan ketawa")
-        val bigramFreq = contextNextIds[wid]
-        if (bigramFreq != null) {
-            score += 45_000 + (bigramFreq / 4)
+        val biFreq = biNextIds[wid]
+        if (biFreq != null) {
+            score += 45_000 + (biFreq / 4)
+        }
+        val triFreq = triNextIds[wid]
+        if (triFreq != null) {
+            score += 80_000 + (triFreq / 2)
         }
 
         if (results.size < limit || score > results.last().score) {
@@ -522,7 +559,6 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         val buf = buffer ?: return
         if (count == 0) return
 
-        // Unsigned 64-bit binary search lower bound
         var lo = 0
         var hi = count
         while (lo < hi) {
@@ -552,21 +588,69 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         var hi = bigramCount
         while (lo < hi) {
             val mid = (lo + hi) ushr 1
-            val midPrev = buf.getInt(bigramsPos + mid * 10)
-            if (midPrev < prevId) lo = mid + 1 else hi = mid
+            if (buf.getInt(bigramsPos + mid * 10) < prevId) lo = mid + 1 else hi = mid
         }
         var idx = lo
         while (idx < bigramCount) {
             val pos = bigramsPos + idx * 10
             if (buf.getInt(pos) != prevId) break
-            val nextId = buf.getInt(pos + 4)
-            val freq = buf.getShort(pos + 8).toInt() and 0xFFFF
-            out[nextId] = freq
+            out[buf.getInt(pos + 4)] = buf.getShort(pos + 8).toInt() and 0xFFFF
             idx++
         }
     }
 
-    fun suggestNextWords(prevWordLower: String, limit: Int = 4): List<ScoredWord> {
+    private fun trigramLowerBound(buf: MappedByteBuffer, id1: Int, id2: Int): Int {
+        var lo = 0
+        var hi = trigramCount
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            val pos = trigramsPos + mid * 14
+            val m1 = buf.getInt(pos)
+            val m2 = buf.getInt(pos + 4)
+            if (m1 < id1 || (m1 == id1 && m2 < id2)) lo = mid + 1 else hi = mid
+        }
+        return lo
+    }
+
+    private fun collectTrigramNextIds(w1Lower: String, w2Lower: String, out: HashMap<Int, Int>) {
+        val buf = buffer ?: return
+        if (trigramCount == 0) return
+        val id1 = findWordId(w1Lower)
+        if (id1 < 0) return
+        val id2 = findWordId(w2Lower)
+        if (id2 < 0) return
+
+        var idx = trigramLowerBound(buf, id1, id2)
+        while (idx < trigramCount) {
+            val pos = trigramsPos + idx * 14
+            if (buf.getInt(pos) != id1 || buf.getInt(pos + 4) != id2) break
+            out[buf.getInt(pos + 8)] = buf.getShort(pos + 12).toInt() and 0xFFFF
+            idx++
+        }
+    }
+
+    fun suggestTrigrams(w1Lower: String, w2Lower: String, limit: Int = 6): List<ScoredWord> {
+        val buf = buffer ?: return emptyList()
+        if (trigramCount == 0 || w1Lower.isEmpty() || w2Lower.isEmpty()) return emptyList()
+        val id1 = findWordId(w1Lower)
+        if (id1 < 0) return emptyList()
+        val id2 = findWordId(w2Lower)
+        if (id2 < 0) return emptyList()
+
+        val out = ArrayList<ScoredWord>(limit)
+        var idx = trigramLowerBound(buf, id1, id2)
+        while (idx < trigramCount && out.size < limit) {
+            val pos = trigramsPos + idx * 14
+            if (buf.getInt(pos) != id1 || buf.getInt(pos + 4) != id2) break
+            val w3Id = buf.getInt(pos + 8)
+            val freq = buf.getShort(pos + 12).toInt() and 0xFFFF
+            out.add(ScoredWord(readWord(w3Id), freq))
+            idx++
+        }
+        return out
+    }
+
+    fun suggestNextWords(prevWordLower: String, limit: Int = 6): List<ScoredWord> {
         val buf = buffer ?: return emptyList()
         if (bigramCount == 0 || prevWordLower.isEmpty()) return emptyList()
         val prevId = findWordId(prevWordLower)
@@ -576,8 +660,7 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         var hi = bigramCount
         while (lo < hi) {
             val mid = (lo + hi) ushr 1
-            val midPrev = buf.getInt(bigramsPos + mid * 10)
-            if (midPrev < prevId) lo = mid + 1 else hi = mid
+            if (buf.getInt(bigramsPos + mid * 10) < prevId) lo = mid + 1 else hi = mid
         }
 
         val out = ArrayList<ScoredWord>(limit)
@@ -585,9 +668,7 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         while (idx < bigramCount && out.size < limit) {
             val entryPos = bigramsPos + idx * 10
             if (buf.getInt(entryPos) != prevId) break
-            val nextId = buf.getInt(entryPos + 4)
-            val freq = buf.getShort(entryPos + 8).toInt() and 0xFFFF
-            out.add(ScoredWord(readWord(nextId), freq))
+            out.add(ScoredWord(readWord(buf.getInt(entryPos + 4)), buf.getShort(entryPos + 8).toInt() and 0xFFFF))
             idx++
         }
         return out
@@ -620,7 +701,16 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         return cost
     }
 
-    fun weightedDamerauDistance(a: String, b: String, maxCost: Int): Int {
+    /**
+     * Weighted Damerau-Levenshtein with optional Exact (x, y) Spatial Touch-Coordinate costing.
+     * When tapPoints[i-1] is very close to target key b[j-1], substitution cost drops to 1!
+     */
+    fun weightedDamerauDistance(
+        a: String,
+        b: String,
+        maxCost: Int,
+        tapPoints: List<TapPoint>? = null
+    ): Int {
         val m = a.length
         val n = b.length
         if (m > 48 || n > 48 || maxCost < 0) return maxCost + 1
@@ -632,16 +722,22 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
 
         for (i in 1..m) {
             val ai = a[i - 1]
+            val tap = tapPoints?.getOrNull(i - 1)
             dpCurr[0] = dpPrev1[0] + if (isVowel(ai)) 2 else 4
             var rowMin = dpCurr[0]
 
             for (j in 1..n) {
                 val bj = b[j - 1]
-                val subCost = when {
-                    ai == bj -> 0
-                    areQwertyNeighbors(ai, bj) -> 2
-                    areQwertyNear(ai, bj) -> 3
-                    else -> 4
+                val subCost = if (ai == bj) {
+                    0
+                } else if (tap != null) {
+                    spatialSubCost(tap, bj)
+                } else {
+                    when {
+                        areQwertyNeighbors(ai, bj) -> 2
+                        areQwertyNear(ai, bj) -> 3
+                        else -> 4
+                    }
                 }
                 val delCost = if (isVowel(ai)) 2 else 4
                 val insCost = if (isVowel(bj)) 2 else 4
@@ -677,6 +773,19 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         return dpPrev1[n]
     }
 
+    private fun spatialSubCost(tap: TapPoint, targetChar: Char): Int {
+        val pos = KEY_POS[targetChar] ?: return 4
+        val dr = tap.row - pos.first
+        val dc = tap.col - pos.second
+        val distSq = dr * dr + dc * dc
+        return when {
+            distSq <= 0.72f -> 1 // thumb landed right on the border of targetChar!
+            distSq <= 1.65f -> 2 // adjacent key
+            distSq <= 4.20f -> 3 // near key
+            else -> 4
+        }
+    }
+
     private fun insertTopK(list: ArrayList<ScoredWord>, item: ScoredWord, k: Int) {
         var i = list.size - 1
         while (i >= 0 && list[i].score < item.score) {
@@ -705,7 +814,7 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         const val LANG_EN = 2
         const val LANG_BOTH = 3
 
-        private val KEY_POS = mapOf(
+        val KEY_POS = mapOf(
             'q' to (0f to 0f), 'w' to (0f to 1f), 'e' to (0f to 2f), 'r' to (0f to 3f), 't' to (0f to 4f),
             'y' to (0f to 5f), 'u' to (0f to 6f), 'i' to (0f to 7f), 'o' to (0f to 8f), 'p' to (0f to 9f),
             'a' to (1f to 0.5f), 's' to (1f to 1.5f), 'd' to (1f to 2.5f), 'f' to (1f to 3.5f),
@@ -765,17 +874,15 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         }
 
         fun fnv1a64(text: String): Long {
-            var h = -3750763034362895579L // 0xCBF29CE484222325 unsigned
+            var h = -3750763034362895579L
             val bytes = text.toByteArray(StandardCharsets.UTF_8)
             for (b in bytes) {
                 h = h xor (b.toLong() and 0xFFL)
-                h *= 1099511628211L // 0x100000001B3
+                h *= 1099511628211L
             }
             return h
         }
 
-        fun compareUnsignedLong(a: Long, b: Long): Int {
-            return java.lang.Long.compareUnsigned(a, b)
-        }
+        fun compareUnsignedLong(a: Long, b: Long): Int = java.lang.Long.compareUnsigned(a, b)
     }
 }

@@ -1,171 +1,90 @@
 package com.fastios.keyboard.data
 
-data class EmojiItem(val emoji: String, val keywords: String)
+import android.content.Context
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.nio.charset.StandardCharsets
+
+data class EmojiItem(val category: Int, val emoji: String, val keywords: String)
+
+data class EmojiCategory(val id: Int, val icon: String, val label: String)
 
 /**
- * Compact offline emoji bank with bilingual Indonesian & English search keywords.
- * Zero external assets or network calls.
+ * Lazy-loaded 1,850+ Unicode CLDR Indonesian & English emoji bank.
+ * Loaded only when the Emoji drawer or search opens, and released when closed (~0 MB RAM while typing).
  */
-object EmojiRepository {
+class EmojiRepository(private val context: Context) {
 
-    val all: List<EmojiItem> = listOf(
-        // Smileys & Emotions
-        EmojiItem("😀", "senyum smile happy senang gembira"),
-        EmojiItem("😃", "senyum lebar smile happy senang"),
-        EmojiItem("😄", "senyum ketawa happy smile"),
-        EmojiItem("😁", "nyengir grin senyum senang"),
-        EmojiItem("😆", "ketawa ngakak laugh haha"),
-        EmojiItem("😅", "keringat gugup sweat nervous haha"),
-        EmojiItem("🤣", "ngakak ketawa rofl lucu banget"),
-        EmojiItem("😂", "ketawa nangis ngakak lol laugh lucu"),
-        EmojiItem("🙂", "senyum tipis smile ok"),
-        EmojiItem("🙃", "terbalik upside down sarkas"),
-        EmojiItem("😉", "kedip wink"),
-        EmojiItem("😊", "senyum malu blush happy ramah"),
-        EmojiItem("😇", "malaikat baik angel suci"),
-        EmojiItem("🥰", "sayang cinta love hati"),
-        EmojiItem("😍", "cinta love suka mata hati"),
-        EmojiItem("🤩", "kagum bintang star keren wow"),
-        EmojiItem("😘", "cium kiss sayang love"),
-        EmojiItem("😋", "enak lezat yum makan lapar"),
-        EmojiItem("😜", "melet bercanda wink tongue"),
-        EmojiItem("🤪", "gila kocak crazy lucu"),
-        EmojiItem("🤨", "curiga heran eyebrow hmm"),
-        EmojiItem("🧐", "teliti mikir monocle"),
-        EmojiItem("🤓", "pintar kutu buku nerd belajar"),
-        EmojiItem("😎", "keren cool kacamata santai"),
-        EmojiItem("🥳", "pesta ulang tahun party selamat"),
-        EmojiItem("😏", "smirk senyum miring"),
-        EmojiItem("😒", "bete kesel unamused bosan"),
-        EmojiItem("😞", "kecewa sedih sad"),
-        EmojiItem("😔", "sedih murung pensive"),
-        EmojiItem("😟", "khawatir cemas worried"),
-        EmojiItem("😕", "bingung confused"),
-        EmojiItem("🙁", "sedih cemberut sad"),
-        EmojiItem("😣", "pusing tahan sakit"),
-        EmojiItem("😖", "kesel pusing frustrated"),
-        EmojiItem("😫", "capek lelah tired"),
-        EmojiItem("😩", "capek banget weary lelah"),
-        EmojiItem("🥺", "mohon please sedih imut"),
-        EmojiItem("😢", "nangis sedih cry sad"),
-        EmojiItem("😭", "nangis banget sedih cry sob"),
-        EmojiItem("😤", "kesel marah hmph"),
-        EmojiItem("😠", "marah angry kesel"),
-        EmojiItem("😡", "marah banget rage angry"),
-        EmojiItem("🤬", "marah umpat swear"),
-        EmojiItem("🤯", "kaget meledak mind blown"),
-        EmojiItem("😳", "malu kaget flushed"),
-        EmojiItem("🥵", "panas gerah hot"),
-        EmojiItem("🥶", "dingin beku cold"),
-        EmojiItem("😱", "takut kaget scream shock"),
-        EmojiItem("😨", "takut cemas fear"),
-        EmojiItem("😰", "panik keringat anxious"),
-        EmojiItem("🤔", "mikir bingung think hmm"),
-        EmojiItem("🤭", "ups tutup mulut oops"),
-        EmojiItem("🤫", "diam rahasia shh quiet"),
-        EmojiItem("🤥", "bohong lie"),
-        EmojiItem("😶", "diam tanpa kata silent"),
-        EmojiItem("😐", "datar netral neutral"),
-        EmojiItem("😑", "datar kesel expressionless"),
-        EmojiItem("🙄", "malas eye roll"),
-        EmojiItem("😴", "tidur ngantuk sleep zzz"),
-        EmojiItem("🤤", "ngiler lapar drool"),
-        EmojiItem("😪", "ngantuk sleepy"),
-        EmojiItem("🤒", "sakit demam sick"),
-        EmojiItem("🤕", "sakit luka hurt"),
-        EmojiItem("🤢", "mual muntah sick"),
-        EmojiItem("🤧", "bersin flu pilek sneeze"),
-        EmojiItem("😵", "pusing dizzy"),
-        EmojiItem("🤠", "koboi cowboy"),
-        EmojiItem("🤡", "badut clown lucu"),
-        EmojiItem("👻", "hantu ghost seram"),
-        EmojiItem("💀", "tengkorak mati skull dead"),
-        EmojiItem("🤖", "robot ai bot"),
-        // Hands & Gestures
-        EmojiItem("👍", "jempol oke ok mantap bagus thumbs up"),
-        EmojiItem("👎", "jelek tidak suka thumbs down"),
-        EmojiItem("👌", "oke ok sip perfect"),
-        EmojiItem("✌️", "damai peace dua"),
-        EmojiItem("🤞", "semoga luck fingers crossed"),
-        EmojiItem("🤟", "love metal"),
-        EmojiItem("🤘", "rock metal keren"),
-        EmojiItem("🤙", "telepon santai call shaka"),
-        EmojiItem("👈", "kiri tunjuk left"),
-        EmojiItem("👉", "kanan tunjuk right"),
-        EmojiItem("👆", "atas tunjuk up"),
-        EmojiItem("👇", "bawah tunjuk down"),
-        EmojiItem("👋", "halo dadah wave bye"),
-        EmojiItem("🤚", "stop tangan hand"),
-        EmojiItem("👏", "tepuk tangan clap hebat selamat"),
-        EmojiItem("🙌", "hore syukur yay hands"),
-        EmojiItem("🤝", "salaman deal sepakat handshake"),
-        EmojiItem("🙏", "makasih terima kasih maaf please pray tolong"),
-        EmojiItem("💪", "kuat semangat strong gym muscle"),
-        EmojiItem("✍️", "tulis catatan write"),
-        // Hearts & Symbols
-        EmojiItem("❤️", "hati cinta love merah heart"),
-        EmojiItem("🧡", "hati oranye love heart"),
-        EmojiItem("💛", "hati kuning love heart"),
-        EmojiItem("💚", "hati hijau love heart"),
-        EmojiItem("💙", "hati biru love heart"),
-        EmojiItem("💜", "hati ungu love heart"),
-        EmojiItem("🖤", "hati hitam love heart"),
-        EmojiItem("🤍", "hati putih love heart"),
-        EmojiItem("💔", "patah hati broken heart sedih"),
-        EmojiItem("💯", "seratus mantap 100 sempurna"),
-        EmojiItem("🔥", "api fire keren lit mantap panas"),
-        EmojiItem("✨", "bintang kilau sparkle keren cantik"),
-        EmojiItem("⭐", "bintang star favorit"),
-        EmojiItem("⚡", "petir cepat fast kilat lightning"),
-        EmojiItem("💥", "ledakan boom"),
-        EmojiItem("🎉", "pesta selamat party congrats"),
-        EmojiItem("🎊", "pesta confetti selamat"),
-        EmojiItem("🎈", "balon ulang tahun party"),
-        EmojiItem("🎁", "hadiah kado gift"),
-        EmojiItem("🏆", "piala juara trophy menang"),
-        // Objects, Food, Tech, Nature
-        EmojiItem("☕", "kopi coffee ngopi minum pagi"),
-        EmojiItem("🍵", "teh tea minum"),
-        EmojiItem("🧋", "boba minuman manis"),
-        EmojiItem("🍔", "burger makan lapar food"),
-        EmojiItem("🍕", "pizza makan lapar food"),
-        EmojiItem("🍜", "mie ramen bakso makan lapar"),
-        EmojiItem("🍛", "nasi makan siang lapar"),
-        EmojiItem("🍰", "kue ulang tahun cake manis"),
-        EmojiItem("🚀", "roket cepat fast rocket launch"),
-        EmojiItem("✈️", "pesawat terbang liburan travel"),
-        EmojiItem("🚗", "mobil jalan car"),
-        EmojiItem("🏍️", "motor ojek jalan"),
-        EmojiItem("🏠", "rumah home"),
-        EmojiItem("🏢", "kantor gedung office kerja"),
-        EmojiItem("📱", "hp hape ponsel phone android ios"),
-        EmojiItem("💻", "laptop kerja coding komputer"),
-        EmojiItem("⌨️", "keyboard ketik"),
-        EmojiItem("🔋", "baterai battery"),
-        EmojiItem("💡", "ide lampu idea lightbulb"),
-        EmojiItem("📌", "pin sematkan clipboard"),
-        EmojiItem("📋", "clipboard salin catatan"),
-        EmojiItem("📝", "catatan tulis note"),
-        EmojiItem("📅", "kalender jadwal tanggal"),
-        EmojiItem("⏰", "jam alarm waktu"),
-        EmojiItem("💰", "uang duit gaji money"),
-        EmojiItem("💳", "kartu rekening bayar card"),
-        EmojiItem("🔒", "kunci privasi aman lock"),
-        EmojiItem("🔑", "kunci key"),
-        EmojiItem("☀️", "matahari pagi cerah sun"),
-        EmojiItem("🌧️", "hujan rain"),
-        EmojiItem("🌙", "bulan malam moon night"),
-        EmojiItem("🌈", "pelangi rainbow"),
-        EmojiItem("✅", "centang selesai benar ok done check"),
-        EmojiItem("❌", "silang salah batal no cross"),
-        EmojiItem("⚠️", "peringatan hati-hati warning"),
-        EmojiItem("❓", "tanya bingung question"),
-        EmojiItem("❗", "penting seru exclamation")
+    private var cachedAll: List<EmojiItem>? = null
+
+    val categories: List<EmojiCategory> = listOf(
+        EmojiCategory(0, "🕒", "Recent"),
+        EmojiCategory(1, "😀", "Smileys"),
+        EmojiCategory(2, "👋", "People"),
+        EmojiCategory(3, "🐾", "Animals"),
+        EmojiCategory(4, "🍔", "Food"),
+        EmojiCategory(5, "✈️", "Travel"),
+        EmojiCategory(6, "⚽", "Activity"),
+        EmojiCategory(7, "💡", "Objects"),
+        EmojiCategory(8, "❤️", "Symbols"),
+        EmojiCategory(9, "🏳️", "Flags")
     )
 
-    fun search(query: String): List<EmojiItem> {
+    private fun ensureLoaded(): List<EmojiItem> {
+        cachedAll?.let { return it }
+        val list = ArrayList<EmojiItem>(1900)
+        try {
+            context.assets.open("emoji_id_en.tsv").use { stream ->
+                BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { reader ->
+                    var line = reader.readLine()
+                    while (line != null) {
+                        val tab1 = line.indexOf('\t')
+                        if (tab1 > 0) {
+                            val tab2 = line.indexOf('\t', tab1 + 1)
+                            if (tab2 > tab1) {
+                                val cat = line.substring(0, tab1).toIntOrNull() ?: 1
+                                val emoji = line.substring(tab1 + 1, tab2)
+                                val kw = line.substring(tab2 + 1)
+                                list.add(EmojiItem(cat, emoji, kw))
+                            }
+                        }
+                        line = reader.readLine()
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        cachedAll = list
+        return list
+    }
+
+    fun byCategory(catId: Int, recentEmojis: List<String>): List<EmojiItem> {
+        if (catId == 0) {
+            if (recentEmojis.isNotEmpty()) {
+                return recentEmojis.map { EmojiItem(0, it, "") }
+            }
+            // Fallback starter recents on first install
+            return listOf("😂", "🤣", "❤️", "🔥", "🙏", "👍", "😊", "😍", "✨", "☕", "😭", "😎", "🎉", "🚀")
+                .map { EmojiItem(0, it, "") }
+        }
+        return ensureLoaded().filter { it.category == catId }
+    }
+
+    fun search(query: String, limit: Int = 70): List<EmojiItem> {
         val q = query.trim().lowercase()
-        if (q.isEmpty()) return all
-        return all.filter { it.keywords.contains(q) || it.emoji == q }
+        val all = ensureLoaded()
+        if (q.isEmpty()) return all.take(limit)
+        val out = ArrayList<EmojiItem>(limit)
+        for (item in all) {
+            if (item.keywords.contains(q) || item.emoji == q) {
+                out.add(item)
+                if (out.size >= limit) break
+            }
+        }
+        return out
+    }
+
+    fun release() {
+        cachedAll = null
     }
 }

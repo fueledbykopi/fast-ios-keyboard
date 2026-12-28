@@ -1,9 +1,26 @@
 #!/usr/bin/env python3
 """
-Builds the FKB2 memory-mapped binary dictionary for FastIOS Keyboard v1.1.1.
-Uses real-world OpenSubtitles frequencies (ID 25k + EN 25k), real Indonesian chat slang,
-real IndoNLU Indonesian bigrams + Google Web Corpus English bigrams (~35,000+ bigrams),
-plus Consonant Skeleton and SymSpell Delete-1 indices.
+Builds the FKB3 memory-mapped binary dictionary for FastIOS Keyboard v1.3.0.
+
+FKB3 Binary Layout (all Little-Endian):
+  [0..32) Header (32 bytes):
+    magic[4]         = b'FKB3'
+    wordCount        (u32)
+    bigramCount      (u32)
+    trigramCount     (u32)
+    skelCount        (u32)
+    del1Count        (u32)
+    stringPoolOffset (u32)
+    reserved[4]      (4 bytes = 0)
+  Tables in order:
+    wordOffsets: u32 * wordCount   (relative to stringPoolOffset)
+    wordFreqs:   u16 * wordCount   (1..65535)
+    wordLangs:   u8  * wordCount   (1=ID, 2=EN, 3=BOTH)
+    bigrams:     (prevId u32, nextId u32, freq u16) * bigramCount                (10 bytes each)
+    trigrams:    (w1Id u32, w2Id u32, w3Id u32, freq u16) * trigramCount         (14 bytes each)
+    skeletons:   (hash64 u64, wordId u32) * skelCount                            (12 bytes each)
+    del1Index:   (hash64 u64, wordId u32) * del1Count                            (12 bytes each)
+    stringPool:  [len u8][utf8 bytes] * wordCount
 """
 import os
 import struct
@@ -16,7 +33,6 @@ LANG_ID = 1
 LANG_EN = 2
 LANG_BOTH = 3
 
-# High-frequency Indonesian chat/slang words missing or under-ranked in formal/subtitle corpora
 ID_SLANG_BOOST = {
     "yg": 54000, "ga": 54000, "gak": 53500, "nggak": 51500, "enggak": 49000, "gk": 48000,
     "udah": 52500, "blm": 46500, "bgt": 49500, "bngt": 45500, "gmn": 46500,
@@ -49,7 +65,6 @@ EN_DAILY_BOOST = {
     "android": 38000, "iphone": 36000, "laugh": 44000, "laughing": 40000,
 }
 
-# Curated high-priority Indonesian & English conversational bigrams
 CURATED_BIGRAMS = [
     ("terima", "kasih", 62000), ("kasih", "banyak", 56000), ("kasih", "ya", 52000),
     ("makasih", "banyak", 58000), ("makasih", "ya", 55000), ("sama", "sama", 58000),
@@ -73,6 +88,57 @@ CURATED_BIGRAMS = [
     ("how", "are", 60000), ("are", "you", 62000), ("let", "me", 58000),
     ("me", "know", 58000), ("see", "you", 58000), ("dont", "laugh", 50000),
     ("make", "me", 50000), ("me", "laugh", 52000), ("no", "problem", 56000),
+]
+
+CURATED_TRIGRAMS = [
+    # High-frequency Indonesian conversational trigrams
+    ("terima", "kasih", "banyak", 63000), ("terima", "kasih", "ya", 58000),
+    ("terima", "kasih", "kak", 54000), ("terima", "kasih", "pak", 52000),
+    ("selamat", "ulang", "tahun", 62000), ("selamat", "pagi", "semua", 52000),
+    ("selamat", "malam", "semua", 50000), ("apa", "kabar", "hari", 50000),
+    ("lagi", "di", "rumah", 58000), ("lagi", "di", "jalan", 56000),
+    ("lagi", "di", "kantor", 54000), ("lagi", "di", "luar", 50000),
+    ("saya", "mau", "tanya", 58000), ("saya", "mau", "makan", 54000),
+    ("saya", "mau", "pesan", 52000), ("aku", "mau", "makan", 56000),
+    ("aku", "mau", "tidur", 52000), ("aku", "mau", "pergi", 50000),
+    ("aku", "lagi", "di", 54000), ("kamu", "lagi", "apa", 58000),
+    ("kamu", "lagi", "dimana", 54000), ("kamu", "udah", "makan", 56000),
+    ("tidak", "bisa", "masuk", 54000), ("tidak", "bisa", "buka", 52000),
+    ("tidak", "bisa", "ikut", 50000), ("gak", "bisa", "ikut", 52000),
+    ("gak", "bisa", "masuk", 52000), ("ga", "bisa", "ikut", 50000),
+    ("jangan", "lupa", "makan", 56000), ("jangan", "lupa", "istirahat", 50000),
+    ("jangan", "lupa", "bawa", 52000), ("mohon", "maaf", "lahir", 54000),
+    ("mohon", "maaf", "atas", 52000), ("mohon", "maaf", "ya", 54000),
+    ("minta", "tolong", "bantu", 54000), ("minta", "tolong", "kirim", 52000),
+    ("kalau", "bisa", "hari", 50000), ("kalo", "bisa", "hari", 50000),
+    ("udah", "sampai", "rumah", 54000), ("baru", "sampai", "rumah", 54000),
+    ("mau", "makan", "apa", 58000), ("mau", "makan", "banget", 50000),
+    ("mau", "tanya", "dulu", 54000), ("mau", "tanya", "dong", 54000),
+    ("sama", "sama", "kak", 52000), ("sama", "sama", "ya", 52000),
+    # High-frequency English conversational trigrams
+    ("thank", "you", "so", 62000), ("thank", "you", "very", 58000),
+    ("you", "so", "much", 64000), ("you", "very", "much", 60000),
+    ("how", "are", "you", 64000), ("are", "you", "doing", 58000),
+    ("are", "you", "okay", 54000), ("are", "you", "free", 52000),
+    ("what", "are", "you", 62000), ("where", "are", "you", 60000),
+    ("i", "dont", "know", 64000), ("i", "dont", "think", 58000),
+    ("i", "dont", "want", 56000), ("i", "dont", "have", 56000),
+    ("i", "want", "to", 62000), ("i", "need", "to", 60000),
+    ("i", "have", "to", 60000), ("i", "would", "like", 58000),
+    ("let", "me", "know", 64000), ("let", "me", "see", 56000),
+    ("let", "me", "check", 54000), ("see", "you", "soon", 60000),
+    ("see", "you", "later", 58000), ("see", "you", "tomorrow", 56000),
+    ("have", "a", "good", 60000), ("have", "a", "great", 58000),
+    ("have", "a", "nice", 58000), ("a", "good", "day", 58000),
+    ("a", "nice", "day", 56000), ("on", "my", "way", 62000),
+    ("by", "the", "way", 62000), ("at", "the", "moment", 56000),
+    ("in", "the", "morning", 56000), ("for", "a", "while", 52000),
+    ("as", "soon", "as", 58000), ("soon", "as", "possible", 60000),
+    ("do", "you", "want", 58000), ("do", "you", "know", 58000),
+    ("do", "you", "have", 58000), ("can", "you", "help", 56000),
+    ("can", "you", "please", 56000), ("would", "you", "like", 56000),
+    ("no", "problem", "at", 52000), ("problem", "at", "all", 54000),
+    ("make", "me", "laugh", 56000), ("dont", "laugh", "at", 52000),
 ]
 
 VOWELS = set("aeiou")
@@ -113,7 +179,6 @@ def load_words():
         else:
             words[w] = [freq, lang]
 
-    # 1. Primary authority: real OpenSubtitles ID 25k + EN 25k frequencies
     id_file = os.path.join(EXTRA_DIR, "id_25k.txt")
     en_file = os.path.join(EXTRA_DIR, "en_25k.txt")
     for path, lang in [(id_file, LANG_ID), (en_file, LANG_EN)]:
@@ -127,7 +192,6 @@ def load_words():
                     freq = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 5000
                     add(w, freq, lang)
 
-    # 2. Genuine Indonesian daily chat slang & English daily contraction boosts
     for w, freq in ID_SLANG_BOOST.items():
         add(w, freq, LANG_ID)
     for w, freq in EN_DAILY_BOOST.items():
@@ -135,7 +199,6 @@ def load_words():
 
     words["i"] = [58000, LANG_EN]
     words["a"] = [58000, LANG_EN]
-
     return words
 
 
@@ -143,7 +206,7 @@ def load_bigrams(word_to_id):
     bigram_map = {}
 
     def put(p, n, freq):
-        if p == "nya" or n == "nya":
+        if p in ("nya", "username") or n in ("nya", "username"):
             return
         if p in word_to_id and n in word_to_id:
             key = (word_to_id[p], word_to_id[n])
@@ -169,15 +232,43 @@ def load_bigrams(word_to_id):
     )
 
 
+def load_trigrams(word_to_id):
+    tri_map = {}
+
+    def put(w1, w2, w3, freq):
+        if "nya" in (w1, w2, w3) or "username" in (w1, w2, w3):
+            return
+        if w1 in word_to_id and w2 in word_to_id and w3 in word_to_id:
+            key = (word_to_id[w1], word_to_id[w2], word_to_id[w3])
+            tri_map[key] = max(tri_map.get(key, 0), min(65535, int(freq)))
+
+    tri_path = os.path.join(EXTRA_DIR, "id_trigrams.txt")
+    if os.path.isfile(tri_path):
+        with open(tri_path, "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.strip().split()
+                if len(parts) == 4 and parts[3].isdigit():
+                    put(parts[0].lower(), parts[1].lower(), parts[2].lower(), int(parts[3]))
+
+    for w1, w2, w3, freq in CURATED_TRIGRAMS:
+        put(w1.lower(), w2.lower(), w3.lower(), freq)
+
+    return sorted(
+        [(w1, w2, w3, f) for (w1, w2, w3), f in tri_map.items()],
+        key=lambda x: (x[0], x[1], -x[3], x[2]),
+    )
+
+
 def build():
     words = load_words()
     sorted_words = sorted(words.keys())
     word_to_id = {w: i for i, w in enumerate(sorted_words)}
 
     sorted_bigrams = load_bigrams(word_to_id)
+    sorted_trigrams = load_trigrams(word_to_id)
 
-    # Consonant Skeleton index (top 20,000 most frequent words)
     by_freq = sorted(range(len(sorted_words)), key=lambda i: -words[sorted_words[i]][0])
+
     skel_entries = []
     seen_skel = set()
     for wid in by_freq[:20000]:
@@ -190,7 +281,6 @@ def build():
                 skel_entries.append(pair)
     skel_entries.sort(key=lambda x: (x[0], -words[sorted_words[x[1]]][0]))
 
-    # SymSpell Delete-1 index (top 12,000 most frequent words, len 3..18)
     del1_entries = []
     seen_del1 = set()
     for wid in by_freq[:12000]:
@@ -207,6 +297,7 @@ def build():
 
     word_count = len(sorted_words)
     bigram_count = len(sorted_bigrams)
+    trigram_count = len(sorted_trigrams)
     skel_count = len(skel_entries)
     del1_count = len(del1_entries)
 
@@ -217,6 +308,7 @@ def build():
         + word_count * 2
         + word_count * 1
         + bigram_count * 10
+        + trigram_count * 14
         + skel_count * 12
         + del1_count * 12
     )
@@ -233,16 +325,17 @@ def build():
 
     os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
     with open(OUT_PATH, "wb") as f:
-        f.write(b"FKB2")
+        f.write(b"FKB3")
         f.write(
             struct.pack(
-                "<IIIII8s",
+                "<IIIIII4s",
                 word_count,
                 bigram_count,
+                trigram_count,
                 skel_count,
                 del1_count,
                 string_pool_offset,
-                b"\x00" * 8,
+                b"\x00" * 4,
             )
         )
         for off in offsets:
@@ -252,6 +345,8 @@ def build():
         f.write(bytes(langs))
         for p, n, fr in sorted_bigrams:
             f.write(struct.pack("<IIH", p, n, fr))
+        for w1, w2, w3, fr in sorted_trigrams:
+            f.write(struct.pack("<IIIH", w1, w2, w3, fr))
         for h, wid in skel_entries:
             f.write(struct.pack("<QI", h, wid))
         for h, wid in del1_entries:
@@ -260,8 +355,8 @@ def build():
 
     size_kb = os.path.getsize(OUT_PATH) / 1024.0
     print(
-        f"Built FKB2 {OUT_PATH}: {word_count} words, {bigram_count} bigrams, "
-        f"{skel_count} skeletons, {del1_count} del1 entries, {size_kb:.1f} KB"
+        f"Built FKB3 {OUT_PATH}: {word_count} words, {bigram_count} bigrams, "
+        f"{trigram_count} trigrams, {skel_count} skeletons, {del1_count} del1 entries, {size_kb:.1f} KB"
     )
 
 

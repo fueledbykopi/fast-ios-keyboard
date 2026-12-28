@@ -28,7 +28,7 @@ data class ShortcutEntry(
  * - Full 1-file JSON backup & restore
  */
 class FastKeyboardDb(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "fast_ios_kb.db", null, 1) {
+    SQLiteOpenHelper(context.applicationContext, "fast_ios_kb.db", null, 2) {
 
     init {
         setWriteAheadLoggingEnabled(true)
@@ -57,6 +57,8 @@ class FastKeyboardDb(context: Context) :
         )
         db.execSQL("CREATE INDEX idx_user_bigrams_prev ON user_bigrams(prev_word, freq DESC)")
 
+        createV2Tables(db)
+
         db.execSQL(
             """
             CREATE TABLE clipboard_items (
@@ -79,7 +81,6 @@ class FastKeyboardDb(context: Context) :
             """.trimIndent()
         )
 
-        // Seed a couple of helpful starter shortcuts (user can edit/delete in Settings)
         val starter = listOf(
             ";salam" to "Halo, terima kasih sudah menghubungi!",
             ";ok" to "Oke siap, terima kasih ya!"
@@ -93,11 +94,41 @@ class FastKeyboardDb(context: Context) :
         }
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    private fun createV2Tables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS user_trigrams (
+                w1 TEXT NOT NULL,
+                w2 TEXT NOT NULL,
+                w3 TEXT NOT NULL,
+                freq INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (w1, w2, w3)
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_user_trigrams_pair ON user_trigrams(w1, w2, freq DESC)")
 
-    // ---------- SELF LEARNING ----------
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS recent_emojis (
+                emoji TEXT PRIMARY KEY,
+                freq INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+    }
 
-    fun recordWord(word: String, prevWord: String?) {
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            createV2Tables(db)
+        }
+    }
+
+    // ---------- SELF LEARNING (WORDS + BIGRAMS + TRIGRAMS) ----------
+
+    fun recordWord(word: String, prevWord: String?, prev2Word: String? = null) {
         val clean = word.trim()
         if (clean.length < 2 || clean.length > 48) return
         val now = System.currentTimeMillis()
@@ -110,13 +141,23 @@ class FastKeyboardDb(context: Context) :
             arrayOf(clean, now)
         )
         if (!prevWord.isNullOrBlank() && prevWord.length <= 48) {
+            val p1 = prevWord.lowercase()
             db.execSQL(
                 """
                 INSERT INTO user_bigrams(prev_word, next_word, freq, updated_at) VALUES(?, ?, 1, ?)
                 ON CONFLICT(prev_word, next_word) DO UPDATE SET freq = freq + 1, updated_at = excluded.updated_at
                 """.trimIndent(),
-                arrayOf(prevWord.lowercase(), clean, now)
+                arrayOf(p1, clean, now)
             )
+            if (!prev2Word.isNullOrBlank() && prev2Word.length <= 48) {
+                db.execSQL(
+                    """
+                    INSERT INTO user_trigrams(w1, w2, w3, freq, updated_at) VALUES(?, ?, ?, 1, ?)
+                    ON CONFLICT(w1, w2, w3) DO UPDATE SET freq = freq + 1, updated_at = excluded.updated_at
+                    """.trimIndent(),
+                    arrayOf(prev2Word.lowercase(), p1, clean, now)
+                )
+            }
         }
     }
 
@@ -133,7 +174,7 @@ class FastKeyboardDb(context: Context) :
         return out
     }
 
-    fun getUserBigrams(prevLower: String, limit: Int = 4): List<Pair<String, Int>> {
+    fun getUserBigrams(prevLower: String, limit: Int = 6): List<Pair<String, Int>> {
         val out = ArrayList<Pair<String, Int>>(limit)
         readableDatabase.rawQuery(
             "SELECT next_word, freq FROM user_bigrams WHERE prev_word = ? ORDER BY freq DESC, updated_at DESC LIMIT ?",
@@ -146,12 +187,51 @@ class FastKeyboardDb(context: Context) :
         return out
     }
 
+    fun getUserTrigrams(w1Lower: String, w2Lower: String, limit: Int = 6): List<Pair<String, Int>> {
+        val out = ArrayList<Pair<String, Int>>(limit)
+        readableDatabase.rawQuery(
+            "SELECT w3, freq FROM user_trigrams WHERE w1 = ? AND w2 = ? ORDER BY freq DESC, updated_at DESC LIMIT ?",
+            arrayOf(w1Lower, w2Lower, limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(c.getString(0) to c.getInt(1))
+            }
+        }
+        return out
+    }
+
     fun forgetUserWord(word: String) {
         val clean = word.trim()
         if (clean.isEmpty()) return
+        val low = clean.lowercase()
         val db = writableDatabase
-        db.delete("user_words", "LOWER(word) = ?", arrayOf(clean.lowercase()))
-        db.delete("user_bigrams", "LOWER(next_word) = ? OR LOWER(prev_word) = ?", arrayOf(clean.lowercase(), clean.lowercase()))
+        db.delete("user_words", "LOWER(word) = ?", arrayOf(low))
+        db.delete("user_bigrams", "LOWER(next_word) = ? OR LOWER(prev_word) = ?", arrayOf(low, low))
+        db.delete("user_trigrams", "LOWER(w1) = ? OR LOWER(w2) = ? OR LOWER(w3) = ?", arrayOf(low, low, low))
+    }
+
+    // ---------- RECENT EMOJIS ----------
+
+    fun recordEmojiUsage(emoji: String) {
+        if (emoji.isEmpty()) return
+        writableDatabase.execSQL(
+            """
+            INSERT INTO recent_emojis(emoji, freq, updated_at) VALUES(?, 1, ?)
+            ON CONFLICT(emoji) DO UPDATE SET freq = freq + 1, updated_at = excluded.updated_at
+            """.trimIndent(),
+            arrayOf(emoji, System.currentTimeMillis())
+        )
+    }
+
+    fun getRecentEmojis(limit: Int = 35): List<String> {
+        val out = ArrayList<String>(limit)
+        readableDatabase.rawQuery(
+            "SELECT emoji FROM recent_emojis ORDER BY updated_at DESC, freq DESC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) out.add(c.getString(0))
+        }
+        return out
     }
 
     // ---------- CLIPBOARD (PIN + LARGE TEXT BANK) ----------

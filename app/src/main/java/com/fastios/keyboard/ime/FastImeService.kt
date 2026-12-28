@@ -31,30 +31,33 @@ import androidx.autofill.inline.UiVersions
 import androidx.autofill.inline.v1.InlineSuggestionUi
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import com.fastios.keyboard.data.EmojiRepository
 import com.fastios.keyboard.data.FastKeyboardDb
 import com.fastios.keyboard.dict.PredictionEngine
 import com.fastios.keyboard.dict.SuggestionItem
+import com.fastios.keyboard.dict.TapPoint
+import com.fastios.keyboard.theme.SuggestionMode
 import com.fastios.keyboard.theme.ThemePrefs
 import com.fastios.keyboard.ui.SettingsActivity
 
 /**
- * FastIOS Keyboard InputMethodService (v1.2.0):
- * - Zero autocorrect, zero auto-capital
- * - Context-aware prefix completion, missing-space word split, contractions, case preservation
- * - FKB2 SymSpell + Consonant Skeleton + 28.9k real ID/EN Bigrams + Language-Lock
- * - Invisible Dynamic Hit-Box (4-byte bitmask) + Long-Press Shift CAPS LOCK
- * - Google Inline Autofill (Android 11+) + Long-Press Suggestion to Forget Learned Word
+ * FastIOS Keyboard InputMethodService (v1.3.0):
+ * - 100% clean full-width top suggestion bar (3 / 4 / 5 / 6 compact / 6 scroll / 6 two-row)
+ * - Clipboard & Settings moved neatly inside the ☺ Unified Drawer (+ long-press ☺ -> Clipboard)
+ * - Exact (x, y) Spatial Touch Decoder + FKB3 Trigrams + Beam Search Highlight/Selection Typo Repair
+ * - 1,852 Unicode CLDR ID+EN emojis (lazy-loaded) + Google Inline Autofill
  */
 class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
     private lateinit var db: FastKeyboardDb
     private lateinit var prefs: ThemePrefs
+    private lateinit var emojiRepo: EmojiRepository
     private lateinit var predictor: PredictionEngine
     private lateinit var panels: PanelsController
 
     private var rootContainer: LinearLayout? = null
-    private var topBar: LinearLayout? = null
-    private var suggestionRow: LinearLayout? = null
+    private var topBar: FrameLayout? = null
+    private var suggestionContainer: FrameLayout? = null
     private var autofillScroll: HorizontalScrollView? = null
     private var autofillRow: LinearLayout? = null
     private var hasActiveAutofill: Boolean = false
@@ -63,9 +66,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
     private var bottomInsetSpacer: View? = null
     private var keyboardView: KeyboardCanvasView? = null
     private var activeOverlayPanel: View? = null
-
-    private var leftClipBtn: TextView? = null
-    private var rightSettingsBtn: TextView? = null
 
     private var activePanelType: PanelType = PanelType.KEYS
     private var inlineSearchMode: InlineSearchMode = InlineSearchMode.NONE
@@ -77,6 +77,9 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
     private var lastShiftTapMs: Long = 0L
     private var lastDeletedUndo: String = ""
     private var lastNavInsetBottomPx: Int = 0
+
+    // Exact (x, y) tap coordinates for the active word
+    private val currentWordTaps = ArrayList<TapPoint>(24)
 
     private var clipboardManager: ClipboardManager? = null
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
@@ -92,19 +95,29 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         super.onCreate()
         db = FastKeyboardDb(this)
         prefs = ThemePrefs(this)
+        emojiRepo = EmojiRepository(this)
         predictor = PredictionEngine(this, db)
         panels = PanelsController(
             context = this,
             db = db,
+            emojiRepo = emojiRepo,
             onCommitText = { text ->
+                currentWordTaps.clear()
                 currentInputConnection?.commitText(text, 1)
-                if (inlineSearchMode == InlineSearchMode.NONE) {
-                    refreshSuggestions()
-                }
+                if (inlineSearchMode == InlineSearchMode.NONE) refreshSuggestions()
+            },
+            onEmojiPicked = { emoji ->
+                currentWordTaps.clear()
+                currentInputConnection?.commitText(emoji, 1)
+                try { db.recordEmojiUsage(emoji) } catch (_: Throwable) {}
             },
             onClosePanel = {
                 exitInlineSearch()
                 showPanel(PanelType.KEYS)
+            },
+            onOpenSettings = { openSettings() },
+            onSwitchDrawerTab = { openClip ->
+                showPanel(if (openClip) PanelType.CLIPBOARD else PanelType.EMOJI)
             },
             onStartInlineSearch = { isEmoji ->
                 startInlineSearch(if (isEmoji) InlineSearchMode.EMOJI else InlineSearchMode.CLIPBOARD)
@@ -127,43 +140,43 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             setBackgroundColor(theme.bgColor)
         }
 
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        // 100% Clean Full-Width Top Bar (no Clipboard/Settings icons here!)
+        val bar = FrameLayout(this).apply {
             setPadding(dp(4), dp(4), dp(4), dp(4))
             setBackgroundColor(theme.topBarBg)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(48)
+                ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
 
-        val clipBtn = makeTopIcon("📋") { togglePanel(PanelType.CLIPBOARD) }
-        val sugRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        val sugWrap = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
+
         val afRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
+                dp(40)
             )
         }
         val afScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(40)
+            )
             addView(afRow)
         }
-        val settingsBtn = makeTopIcon("⚙") { openSettings() }
 
-        bar.addView(clipBtn)
-        bar.addView(sugRow)
+        bar.addView(sugWrap)
         bar.addView(afScroll)
-        bar.addView(settingsBtn)
         autofillScroll = afScroll
         autofillRow = afRow
 
@@ -186,8 +199,11 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             listener = this@FastImeService
             applyConfig(
                 newTheme = theme,
+                style = prefs.keyLayoutStyle,
                 borders = prefs.keyBorders,
-                heightDp = prefs.keyHeightDp()
+                heightDp = prefs.keyHeightDp(),
+                dynamicHitbox = prefs.enableDynamicHitbox,
+                capsLockHold = prefs.enableCapsLockHold
             )
             setKeyboardState(layoutMode, shiftState)
         }
@@ -218,13 +234,11 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
         rootContainer = root
         topBar = bar
-        suggestionRow = sugRow
+        suggestionContainer = sugWrap
         inlineSearchSlot = searchSlot
         bodySlot = slot
         bottomInsetSpacer = spacer
         keyboardView = kb
-        leftClipBtn = clipBtn
-        rightSettingsBtn = settingsBtn
 
         refreshSuggestions()
         return root
@@ -235,6 +249,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         shiftState = ShiftState.OFF
         layoutMode = LayoutMode.ALPHA
         lastDeletedUndo = ""
+        currentWordTaps.clear()
         clearAutofillStrip()
         exitInlineSearch()
         showPanel(PanelType.KEYS)
@@ -243,6 +258,28 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         captureCurrentClipboard()
         refreshSuggestions()
         rootContainer?.requestApplyInsets()
+    }
+
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        if (newSelStart != newSelEnd) {
+            currentWordTaps.clear()
+            if (inlineSearchMode == InlineSearchMode.NONE && !hasActiveAutofill) {
+                refreshSuggestions()
+            }
+        } else if (oldSelStart != oldSelEnd) {
+            currentWordTaps.clear()
+            if (inlineSearchMode == InlineSearchMode.NONE && !hasActiveAutofill) {
+                refreshSuggestions()
+            }
+        }
     }
 
     private fun isLandscape(): Boolean =
@@ -259,22 +296,25 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        currentWordTaps.clear()
         clearAutofillStrip()
         exitInlineSearch()
         showPanel(PanelType.KEYS)
+        emojiRepo.release()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         clipboardManager?.removePrimaryClipChangedListener(clipListener)
         keyboardView?.releaseBitmaps()
+        emojiRepo.release()
         predictor.close()
         db.close()
     }
 
     private fun computeBottomClearancePx(navInsetBottom: Int): Int {
         if (navInsetBottom > 0) lastNavInsetBottomPx = navInsetBottom
-        if (isLandscape()) return 0
+        if (isLandscape()) return lastNavInsetBottomPx.coerceAtMost(dp(12))
         val systemNavPx = if (lastNavInsetBottomPx > 0) {
             lastNavInsetBottomPx
         } else {
@@ -287,14 +327,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
     private fun applyCurrentTheme() {
         val theme = prefs.currentTheme()
         rootContainer?.setBackgroundColor(theme.bgColor)
-        topBar?.let { bar ->
-            bar.setBackgroundColor(theme.topBarBg)
-            val barH = dp(if (isLandscape()) 34 else 48)
-            if (bar.layoutParams.height != barH) {
-                bar.layoutParams.height = barH
-                bar.requestLayout()
-            }
-        }
+        topBar?.setBackgroundColor(theme.topBarBg)
         bottomInsetSpacer?.let { sp ->
             sp.setBackgroundColor(theme.bgColor)
             val targetH = computeBottomClearancePx(lastNavInsetBottomPx)
@@ -303,34 +336,15 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
                 sp.requestLayout()
             }
         }
-        leftClipBtn?.setTextColor(theme.keyFg)
-        rightSettingsBtn?.setTextColor(theme.keyFg)
         keyboardView?.applyConfig(
             newTheme = theme,
+            style = prefs.keyLayoutStyle,
             borders = prefs.keyBorders,
-            heightDp = prefs.keyHeightDp()
+            heightDp = prefs.keyHeightDp(),
+            dynamicHitbox = prefs.enableDynamicHitbox,
+            capsLockHold = prefs.enableCapsLockHold
         )
         keyboardView?.setKeyboardState(layoutMode, shiftState)
-    }
-
-    private fun makeTopIcon(symbol: String, onClick: () -> Unit): TextView {
-        return TextView(this).apply {
-            text = symbol
-            gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setTextColor(prefs.currentTheme().keyFg)
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun togglePanel(target: PanelType) {
-        exitInlineSearch()
-        if (activePanelType == target) {
-            showPanel(PanelType.KEYS)
-        } else {
-            showPanel(target)
-        }
     }
 
     private fun showPanel(target: PanelType) {
@@ -345,10 +359,11 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         activePanelType = target
         if (target == PanelType.KEYS) {
             kb.visibility = View.VISIBLE
+            emojiRepo.release()
             return
         }
 
-        val panelH = if (kb.height > 0) kb.height else dp(245)
+        val panelH = if (kb.height > 0) kb.height else dp(252)
         val theme = prefs.currentTheme()
         val overlay = when (target) {
             PanelType.CLIPBOARD -> panels.buildClipboardPanel(theme, panelH)
@@ -364,7 +379,14 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
     private fun startInlineSearch(mode: InlineSearchMode) {
         val searchSlot = inlineSearchSlot ?: return
-        showPanel(PanelType.KEYS)
+        // Keep KeyboardCanvasView visible so user can type into search!
+        activeOverlayPanel?.let {
+            bodySlot?.removeView(it)
+            activeOverlayPanel = null
+        }
+        activePanelType = PanelType.KEYS
+        keyboardView?.visibility = View.VISIBLE
+
         inlineSearchMode = mode
         inlineSearchQuery.setLength(0)
         keyboardView?.setLikelyNextCharMask(0)
@@ -393,6 +415,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         inlineSearchSlot?.removeAllViews()
         inlineSearchSlot?.visibility = View.GONE
         topBar?.visibility = View.VISIBLE
+        emojiRepo.release()
         refreshSuggestions()
     }
 
@@ -430,7 +453,11 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         val now = System.currentTimeMillis()
         shiftState = when (shiftState) {
             ShiftState.CAPS_LOCK -> ShiftState.OFF
-            ShiftState.SHIFTED -> if (now - lastShiftTapMs <= 340L) ShiftState.CAPS_LOCK else ShiftState.OFF
+            ShiftState.SHIFTED -> if (prefs.enableCapsLockHold && now - lastShiftTapMs <= 340L) {
+                ShiftState.CAPS_LOCK
+            } else {
+                ShiftState.OFF
+            }
             ShiftState.OFF -> ShiftState.SHIFTED
         }
         lastShiftTapMs = now
@@ -438,13 +465,19 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
     }
 
     override fun onShiftLongPress() {
+        if (!prefs.enableCapsLockHold) return
         shiftState = if (shiftState == ShiftState.CAPS_LOCK) ShiftState.OFF else ShiftState.CAPS_LOCK
         keyboardView?.setKeyboardState(layoutMode, shiftState)
     }
 
+    override fun onEmojiLongPress() {
+        exitInlineSearch()
+        showPanel(PanelType.CLIPBOARD)
+    }
+
     // ---------- KEYBOARD CALLBACKS ----------
 
-    override fun onKeyPress(key: KeySpec) {
+    override fun onKeyPress(key: KeySpec, tapPoint: TapPoint?) {
         if (inlineSearchMode != InlineSearchMode.NONE) {
             when (key.type) {
                 KeyType.SHIFT -> handleShiftTap()
@@ -506,56 +539,54 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
                 keyboardView?.setKeyboardState(layoutMode, shiftState)
             }
 
-            KeyType.EMOJI -> togglePanel(PanelType.EMOJI)
+            KeyType.EMOJI -> {
+                exitInlineSearch()
+                showPanel(if (activePanelType == PanelType.KEYS) PanelType.EMOJI else PanelType.KEYS)
+            }
 
             KeyType.BACKSPACE -> {
-                performBackspace()
+                lastDeletedUndo = ""
+                val selected = ic.getSelectedText(0)
+                if (!selected.isNullOrEmpty()) {
+                    currentWordTaps.clear()
+                    ic.commitText("", 1)
+                } else {
+                    if (currentWordTaps.isNotEmpty()) currentWordTaps.removeAt(currentWordTaps.size - 1)
+                    ic.deleteSurroundingText(1, 0)
+                }
+                refreshSuggestions()
             }
 
             KeyType.SPACE -> {
-                val (curr, prev) = readWordContext()
+                val (curr, prev, prev2) = readWordContext()
                 if (curr.isNotEmpty()) {
-                    predictor.learnWordAsync(curr, prev)
+                    predictor.learnWordAsync(curr, prev, prev2, prefs.enableSelfLearning)
                 }
+                currentWordTaps.clear()
                 lastDeletedUndo = ""
                 ic.commitText(" ", 1)
                 refreshSuggestions()
             }
 
             KeyType.ENTER -> {
-                val (curr, prev) = readWordContext()
+                val (curr, prev, prev2) = readWordContext()
                 if (curr.isNotEmpty()) {
-                    predictor.learnWordAsync(curr, prev)
+                    predictor.learnWordAsync(curr, prev, prev2, prefs.enableSelfLearning)
                 }
+                currentWordTaps.clear()
                 lastDeletedUndo = ""
-                val info = currentInputEditorInfo
-                val isMultiLine = info != null && (info.inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
-                val noEnterAction = info != null && (info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
-                val action = info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
-
-                if (!isMultiLine && !noEnterAction &&
-                    action != EditorInfo.IME_ACTION_NONE &&
-                    action != EditorInfo.IME_ACTION_UNSPECIFIED
-                ) {
-                    val handled = if (info != null && info.actionId != 0) {
-                        ic.performEditorAction(info.actionId)
-                    } else {
-                        ic.performEditorAction(action)
-                    }
-                    if (!handled) {
-                        sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
-                    }
-                } else {
-                    // Real KEYCODE_ENTER works reliably on EditText, Instagram/Facebook, WebViews & React Native
-                    sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
-                }
+                handleEnterKey(ic)
                 refreshSuggestions()
             }
 
             KeyType.CHAR -> {
                 lastDeletedUndo = ""
+                if (tapPoint != null && key.output.length == 1 && key.output[0].isLetter()) {
+                    if (currentWordTaps.size < 26) currentWordTaps.add(tapPoint)
+                } else {
+                    currentWordTaps.clear()
+                }
                 ic.commitText(key.output, 1)
-                // Release single-shot SHIFT; keep CAPS_LOCK active until Shift is pressed again
                 if (shiftState == ShiftState.SHIFTED) {
                     shiftState = ShiftState.OFF
                     keyboardView?.setKeyboardState(layoutMode, shiftState)
@@ -565,22 +596,31 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         }
     }
 
-    private fun performBackspace() {
-        val ic = currentInputConnection ?: return
-        val selected = try {
-            ic.getSelectedText(0)
-        } catch (_: Throwable) {
-            null
+    private fun handleEnterKey(ic: android.view.inputmethod.InputConnection) {
+        val info = currentInputEditorInfo
+        val imeOptions = info?.imeOptions ?: 0
+        val action = imeOptions and EditorInfo.IME_MASK_ACTION
+        val noEnterAction = (imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
+        val isMultiLine = info != null &&
+            (info.inputType and InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT &&
+            (info.inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+
+        if (!noEnterAction &&
+            action != EditorInfo.IME_ACTION_NONE &&
+            action != EditorInfo.IME_ACTION_UNSPECIFIED &&
+            (!isMultiLine || action == EditorInfo.IME_ACTION_SEND || action == EditorInfo.IME_ACTION_SEARCH || action == EditorInfo.IME_ACTION_GO)
+        ) {
+            if (!ic.performEditorAction(action)) {
+                ic.commitText("\n", 1)
+            }
+        } else {
+            ic.commitText("\n", 1)
         }
-        lastDeletedUndo = if (!selected.isNullOrEmpty()) selected.toString() else ""
-        // Hardware KEYCODE_DEL reliably deletes both highlighted selections (Instagram/Facebook/WebView/EditText)
-        // and single characters/emojis before the cursor
-        sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
-        refreshSuggestions()
     }
 
     override fun onCursorMove(deltaSteps: Int) {
         if (inlineSearchMode != InlineSearchMode.NONE) return
+        currentWordTaps.clear()
         val ic = currentInputConnection ?: return
         val keyCode = if (deltaSteps > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
         val count = kotlin.math.abs(deltaSteps).coerceAtMost(6)
@@ -596,15 +636,12 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             inlineSearchHolder?.updateQuery("")
             return
         }
+        currentWordTaps.clear()
         val ic = currentInputConnection ?: return
-        val selected = try {
-            ic.getSelectedText(0)
-        } catch (_: Throwable) {
-            null
-        }
+        val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
-            lastDeletedUndo = selected.toString()
-            sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+            lastDeletedUndo = selected.toString() + lastDeletedUndo
+            ic.commitText("", 1)
             refreshSuggestions()
             return
         }
@@ -632,92 +669,264 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             }
             return
         }
-        performBackspace()
+        val ic = currentInputConnection ?: return
+        val selected = ic.getSelectedText(0)
+        if (!selected.isNullOrEmpty()) {
+            currentWordTaps.clear()
+            ic.commitText("", 1)
+        } else {
+            if (currentWordTaps.isNotEmpty()) currentWordTaps.removeAt(currentWordTaps.size - 1)
+            ic.deleteSurroundingText(1, 0)
+        }
+        refreshSuggestions()
     }
 
-    // ---------- CENTERED LARGE SUGGESTIONS + DYNAMIC HIT-BOX ----------
+    // ---------- 3–6 SUGGESTION BAR + HIGHLIGHT REPAIR ----------
 
-    private fun readWordContext(): Pair<String, String?> {
-        val ic = currentInputConnection ?: return "" to null
-        val before = ic.getTextBeforeCursor(80, 0)?.toString() ?: return "" to null
-        if (before.isEmpty()) return "" to null
+    private fun cleanToken(tok: String?): String? =
+        tok?.trim(',', '.', '!', '?', ';', ':', '"', '\'', '(', ')')?.takeIf { it.isNotEmpty() }
+
+    private fun readWordContext(): Triple<String, String?, String?> {
+        val ic = currentInputConnection ?: return Triple("", null, null)
+        val before = ic.getTextBeforeCursor(100, 0)?.toString() ?: return Triple("", null, null)
+        if (before.isEmpty()) return Triple("", null, null)
 
         if (before.last().isWhitespace()) {
             val tokens = before.trimEnd().split(Regex("\\s+"))
-            val prev = tokens.lastOrNull()?.trim(',', '.', '!', '?', ';', ':', '"', '\'', '(', ')')?.takeIf { it.isNotEmpty() }
-            return "" to prev
+            val prev = cleanToken(tokens.lastOrNull())
+            val prev2 = if (tokens.size >= 2) cleanToken(tokens[tokens.size - 2]) else null
+            return Triple("", prev, prev2)
         } else {
             val tokens = before.split(Regex("\\s+"))
             val curr = tokens.lastOrNull().orEmpty()
-            val prev = if (tokens.size >= 2) {
-                tokens[tokens.size - 2].trim(',', '.', '!', '?', ';', ':', '"', '\'', '(', ')').takeIf { it.isNotEmpty() }
-            } else null
-            return curr to prev
+            val prev = if (tokens.size >= 2) cleanToken(tokens[tokens.size - 2]) else null
+            val prev2 = if (tokens.size >= 3) cleanToken(tokens[tokens.size - 3]) else null
+            return Triple(curr, prev, prev2)
         }
     }
 
     private fun refreshSuggestions() {
-        val row = suggestionRow ?: return
+        val wrap = suggestionContainer ?: return
         val theme = prefs.currentTheme()
-        val (curr, prev) = readWordContext()
+        val mode = prefs.suggestionMode
+        val ic = currentInputConnection
 
-        // Update invisible Dynamic Hit-Box bitmask (4 bytes)
-        keyboardView?.setLikelyNextCharMask(predictor.likelyNextCharMask(curr))
+        // 1. Check for Highlighted / Selected Text Repair first!
+        val selectedText = if (prefs.enableSelectionRepair) ic?.getSelectedText(0)?.toString() else null
+        if (!selectedText.isNullOrBlank()) {
+            keyboardView?.setLikelyNextCharMask(0)
+            val (_, prev, prev2) = readWordContext()
+            val repairs = predictor.repairHighlightedText(selectedText, prev, prev2, limit = mode.count)
+            renderSuggestionChips(wrap, repairs, mode, theme, curr = "", prev = prev, prev2 = prev2)
+            return
+        }
 
-        val items = predictor.suggest(curr, prev, lastDeletedUndo.ifEmpty { null }, limit = 3)
+        // 2. Normal typing prediction / completion / spatial typo
+        val (curr, prev, prev2) = readWordContext()
+        if (curr.length != currentWordTaps.size) {
+            currentWordTaps.clear()
+        }
 
-        row.removeAllViews()
-        if (items.isEmpty()) return
+        keyboardView?.setLikelyNextCharMask(
+            if (prefs.enableDynamicHitbox) predictor.likelyNextCharMask(curr) else 0
+        )
 
-        val ordered = if (items.size == 3) listOf(items[1], items[0], items[2]) else items
-        val primaryIdx = if (items.size == 3) 1 else 0
+        val items = predictor.suggest(
+            currentWord = curr,
+            prevWord = prev,
+            prev2Word = prev2,
+            undoText = lastDeletedUndo.ifEmpty { null },
+            tapPoints = if (currentWordTaps.size == curr.length && curr.isNotEmpty()) currentWordTaps else null,
+            useSpatial = prefs.enableSpatialDecoder,
+            useContext = prefs.enableContextPrediction,
+            limit = mode.count
+        )
+        renderSuggestionChips(wrap, items, mode, theme, curr, prev, prev2)
+    }
 
-        for ((idx, item) in ordered.withIndex()) {
-            val isPrimary = idx == primaryIdx
-            val chip = TextView(this).apply {
-                text = item.display
-                gravity = Gravity.CENTER
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                setTextColor(theme.chipFg)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isPrimary) 16f else 15f)
-                paint.isFakeBoldText = isPrimary
-                setPadding(dp(8), dp(6), dp(8), dp(6))
-                background = GradientDrawable().apply {
-                    setColor(if (isPrimary) theme.keyBg else theme.chipBg)
-                    cornerRadius = dp(8).toFloat()
+    private fun renderSuggestionChips(
+        wrap: FrameLayout,
+        items: List<SuggestionItem>,
+        mode: SuggestionMode,
+        theme: com.fastios.keyboard.theme.KeyboardTheme,
+        curr: String,
+        prev: String?,
+        prev2: String?
+    ) {
+        wrap.removeAllViews()
+
+        // Ensure bar stays a clean consistent height even when empty
+        val minBarH = if (mode == SuggestionMode.COUNT_6_TWO_ROWS && items.size > 3) dp(72) else dp(40)
+        if (items.isEmpty()) {
+            wrap.addView(View(this).apply {
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40))
+            })
+            return
+        }
+
+        // Full-width single-item sentence repair banner
+        if (items.size == 1 && items[0].isSelectionRepair && items[0].display.startsWith("✨ ")) {
+            val chip = makeSuggestionChip(items[0], isPrimary = true, textSp = 14.5f, padH = dp(10), theme = theme, curr = curr, prev = prev, prev2 = prev2)
+            chip.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40))
+            wrap.addView(chip)
+            return
+        }
+
+        when (mode) {
+            SuggestionMode.COUNT_3, SuggestionMode.COUNT_4 -> {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER
+                    layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40))
                 }
-                layoutParams = LinearLayout.LayoutParams(
-                    0,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    1f
-                ).apply {
-                    marginStart = dp(3)
-                    marginEnd = dp(3)
+                val ordered = if (mode == SuggestionMode.COUNT_3 && items.size == 3) {
+                    listOf(items[1], items[0], items[2])
+                } else items
+                val primaryIdx = if (mode == SuggestionMode.COUNT_3 && items.size == 3) 1 else 0
+                val sp = if (mode == SuggestionMode.COUNT_4) 14.5f else 15.5f
+
+                for ((idx, item) in ordered.withIndex()) {
+                    val isPrimary = idx == primaryIdx
+                    val chip = makeSuggestionChip(item, isPrimary, if (isPrimary) sp + 0.5f else sp, dp(6), theme, curr, prev, prev2)
+                    chip.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                        marginStart = dp(2)
+                        marginEnd = dp(2)
+                    }
+                    row.addView(chip)
                 }
-                setOnClickListener { applySuggestion(item, curr, prev) }
-                if (!item.isUndo && !item.isShortcut) {
-                    setOnLongClickListener {
-                        predictor.forgetWordAsync(item.display)
-                        Toast.makeText(
-                            this@FastImeService,
-                            "Dihapus dari kamus belajar: ${item.display}",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                        refreshSuggestions()
-                        true
+                wrap.addView(row)
+            }
+
+            SuggestionMode.COUNT_6_COMPACT -> {
+                // 6 compact words on 1 single row with auto-shrinking font (no scrolling needed!)
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER
+                    layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40))
+                }
+                for ((idx, item) in items.withIndex()) {
+                    val sp = when {
+                        item.display.length >= 9 -> 10.5f
+                        item.display.length >= 7 -> 11.2f
+                        else -> 12.2f
+                    }
+                    val chip = makeSuggestionChip(item, idx == 0, sp, dp(2), theme, curr, prev, prev2)
+                    chip.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                        marginStart = dp(1)
+                        marginEnd = dp(1)
+                    }
+                    row.addView(chip)
+                }
+                wrap.addView(row)
+            }
+
+            SuggestionMode.COUNT_5_SCROLL, SuggestionMode.COUNT_6_SCROLL -> {
+                val scroll = HorizontalScrollView(this).apply {
+                    isHorizontalScrollBarEnabled = false
+                    layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40))
+                }
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                }
+                for ((idx, item) in items.withIndex()) {
+                    val chip = makeSuggestionChip(item, idx == 0, 14.5f, dp(12), theme, curr, prev, prev2)
+                    chip.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                        marginStart = dp(2)
+                        marginEnd = dp(2)
+                    }
+                    row.addView(chip)
+                }
+                scroll.addView(row)
+                wrap.addView(scroll)
+            }
+
+            SuggestionMode.COUNT_6_TWO_ROWS -> {
+                val col = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, minBarH)
+                }
+                val firstRowItems = items.take(3)
+                val secondRowItems = items.drop(3).take(3)
+
+                fun buildSubRow(sub: List<SuggestionItem>, highlightFirst: Boolean): LinearLayout {
+                    return LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                            bottomMargin = dp(2)
+                        }
+                        for ((i, item) in sub.withIndex()) {
+                            val chip = makeSuggestionChip(item, highlightFirst && i == 0, 13.5f, dp(5), theme, curr, prev, prev2)
+                            chip.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                                marginStart = dp(2)
+                                marginEnd = dp(2)
+                            }
+                            addView(chip)
+                        }
                     }
                 }
+                col.addView(buildSubRow(firstRowItems, highlightFirst = true))
+                if (secondRowItems.isNotEmpty()) {
+                    col.addView(buildSubRow(secondRowItems, highlightFirst = false))
+                }
+                wrap.addView(col)
             }
-            row.addView(chip)
         }
     }
 
-    private fun applySuggestion(item: SuggestionItem, currentWord: String, prevWord: String?) {
+    private fun makeSuggestionChip(
+        item: SuggestionItem,
+        isPrimary: Boolean,
+        textSp: Float,
+        padH: Int,
+        theme: com.fastios.keyboard.theme.KeyboardTheme,
+        curr: String,
+        prev: String?,
+        prev2: String?
+    ): TextView {
+        return TextView(this).apply {
+            text = item.display
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(theme.chipFg)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp)
+            paint.isFakeBoldText = isPrimary
+            setPadding(padH, dp(4), padH, dp(4))
+            background = GradientDrawable().apply {
+                setColor(if (isPrimary) theme.keyBg else theme.chipBg)
+                cornerRadius = dp(8).toFloat()
+            }
+            setOnClickListener { applySuggestion(item, curr, prev, prev2) }
+            if (!item.isUndo && !item.isShortcut && !item.isSelectionRepair) {
+                setOnLongClickListener {
+                    predictor.forgetWordAsync(item.display)
+                    Toast.makeText(
+                        this@FastImeService,
+                        "Dihapus dari kamus belajar: ${item.display}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    refreshSuggestions()
+                    true
+                }
+            }
+        }
+    }
+
+    private fun applySuggestion(item: SuggestionItem, currentWord: String, prevWord: String?, prev2Word: String?) {
         val ic = currentInputConnection ?: return
+        currentWordTaps.clear()
+
         if (item.isUndo) {
             ic.commitText(item.insertText, 1)
             lastDeletedUndo = ""
+            refreshSuggestions()
+            return
+        }
+        if (item.isSelectionRepair) {
+            // commitText automatically replaces the currently highlighted selection!
+            ic.commitText(item.insertText, 1)
             refreshSuggestions()
             return
         }
@@ -731,7 +940,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         }
         ic.commitText(textToInsert, 1)
         if (!item.isShortcut) {
-            predictor.learnWordAsync(item.insertText.trim(), prevWord)
+            predictor.learnWordAsync(item.insertText.trim(), prevWord, prev2Word, prefs.enableSelfLearning)
         }
         refreshSuggestions()
     }
@@ -742,7 +951,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         hasActiveAutofill = false
         autofillRow?.removeAllViews()
         autofillScroll?.visibility = View.GONE
-        suggestionRow?.visibility = View.VISIBLE
+        suggestionContainer?.visibility = View.VISIBLE
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -774,7 +983,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         val afScroll = autofillScroll ?: return false
         afRow.removeAllViews()
         hasActiveAutofill = true
-        suggestionRow?.visibility = View.GONE
+        suggestionContainer?.visibility = View.GONE
         afScroll.visibility = View.VISIBLE
 
         val chipSize = Size(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40))
