@@ -8,17 +8,27 @@ import android.content.res.Configuration
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Build
+import android.os.Bundle
 import android.text.InputType
 import android.text.TextUtils
+import android.util.Size
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InlineSuggestionsRequest
+import android.view.inputmethod.InlineSuggestionsResponse
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
+import android.widget.inline.InlinePresentationSpec
+import androidx.annotation.RequiresApi
+import androidx.autofill.inline.UiVersions
+import androidx.autofill.inline.v1.InlineSuggestionUi
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.fastios.keyboard.data.FastKeyboardDb
@@ -28,12 +38,12 @@ import com.fastios.keyboard.theme.ThemePrefs
 import com.fastios.keyboard.ui.SettingsActivity
 
 /**
- * FastIOS Keyboard InputMethodService (v1.1.0):
+ * FastIOS Keyboard InputMethodService (v1.2.0):
  * - Zero autocorrect, zero auto-capital
- * - FKB2 SymSpell + Consonant Skeleton + Context Bigram + Language-Lock predictions
- * - Invisible Dynamic Hit-Box (4-byte bitmask)
- * - Long-Press Shift (or double-tap Shift) -> CAPS LOCK
- * - Big centered suggestion slots (48dp bar) & bottom gesture-pill clearance
+ * - Context-aware prefix completion, missing-space word split, contractions, case preservation
+ * - FKB2 SymSpell + Consonant Skeleton + 28.9k real ID/EN Bigrams + Language-Lock
+ * - Invisible Dynamic Hit-Box (4-byte bitmask) + Long-Press Shift CAPS LOCK
+ * - Google Inline Autofill (Android 11+) + Long-Press Suggestion to Forget Learned Word
  */
 class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
@@ -45,6 +55,9 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
     private var rootContainer: LinearLayout? = null
     private var topBar: LinearLayout? = null
     private var suggestionRow: LinearLayout? = null
+    private var autofillScroll: HorizontalScrollView? = null
+    private var autofillRow: LinearLayout? = null
+    private var hasActiveAutofill: Boolean = false
     private var inlineSearchSlot: FrameLayout? = null
     private var bodySlot: FrameLayout? = null
     private var bottomInsetSpacer: View? = null
@@ -131,11 +144,28 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
         }
+        val afRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        val afScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            addView(afRow)
+        }
         val settingsBtn = makeTopIcon("⚙") { openSettings() }
 
         bar.addView(clipBtn)
         bar.addView(sugRow)
+        bar.addView(afScroll)
         bar.addView(settingsBtn)
+        autofillScroll = afScroll
+        autofillRow = afRow
 
         val searchSlot = FrameLayout(this).apply {
             visibility = View.GONE
@@ -205,6 +235,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         shiftState = ShiftState.OFF
         layoutMode = LayoutMode.ALPHA
         lastDeletedUndo = ""
+        clearAutofillStrip()
         exitInlineSearch()
         showPanel(PanelType.KEYS)
         applyCurrentTheme()
@@ -228,6 +259,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        clearAutofillStrip()
         exitInlineSearch()
         showPanel(PanelType.KEYS)
     }
@@ -664,6 +696,18 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
                     marginEnd = dp(3)
                 }
                 setOnClickListener { applySuggestion(item, curr, prev) }
+                if (!item.isUndo && !item.isShortcut) {
+                    setOnLongClickListener {
+                        predictor.forgetWordAsync(item.display)
+                        Toast.makeText(
+                            this@FastImeService,
+                            "Dihapus dari kamus belajar: ${item.display}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        refreshSuggestions()
+                        true
+                    }
+                }
             }
             row.addView(chip)
         }
@@ -680,7 +724,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         if (item.replaceCurrentWord && currentWord.isNotEmpty()) {
             ic.deleteSurroundingText(currentWord.length, 0)
         }
-        // Respect CAPS_LOCK if user taps a suggestion while CAPS LOCK is on
         val textToInsert = if (shiftState == ShiftState.CAPS_LOCK && !item.isShortcut) {
             item.insertText.uppercase()
         } else {
@@ -691,5 +734,67 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             predictor.learnWordAsync(item.insertText.trim(), prevWord)
         }
         refreshSuggestions()
+    }
+
+    // ---------- GOOGLE INLINE AUTOFILL (ANDROID 11+ / API 30+) ----------
+
+    private fun clearAutofillStrip() {
+        hasActiveAutofill = false
+        autofillRow?.removeAllViews()
+        autofillScroll?.visibility = View.GONE
+        suggestionRow?.visibility = View.VISIBLE
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    override fun onCreateInlineSuggestionsRequest(uiExtras: Bundle): InlineSuggestionsRequest {
+        val stylesBuilder = UiVersions.newStylesBuilder()
+        val style = InlineSuggestionUi.newStyleBuilder().build()
+        stylesBuilder.addStyle(style)
+        val stylesBundle = stylesBuilder.build()
+
+        val spec = InlinePresentationSpec.Builder(
+            Size(dp(80), dp(36)),
+            Size(dp(260), dp(42))
+        ).setStyle(stylesBundle).build()
+
+        return InlineSuggestionsRequest.Builder(listOf(spec))
+            .setMaxSuggestionCount(5)
+            .build()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
+        val suggestions = response.inlineSuggestions
+        if (suggestions.isEmpty()) {
+            clearAutofillStrip()
+            return true
+        }
+
+        val afRow = autofillRow ?: return false
+        val afScroll = autofillScroll ?: return false
+        afRow.removeAllViews()
+        hasActiveAutofill = true
+        suggestionRow?.visibility = View.GONE
+        afScroll.visibility = View.VISIBLE
+
+        val chipSize = Size(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40))
+        for (inlineSug in suggestions) {
+            try {
+                inlineSug.inflate(this, chipSize, mainExecutor) { contentView ->
+                    if (contentView != null && hasActiveAutofill) {
+                        val lp = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            marginStart = dp(4)
+                            marginEnd = dp(4)
+                        }
+                        afRow.addView(contentView, lp)
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return true
     }
 }

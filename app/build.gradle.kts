@@ -11,8 +11,8 @@ android {
         applicationId = "com.fastios.keyboard"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.1.1"
+        versionCode = 7
+        versionName = "1.2.0"
 
         vectorDrawables {
             useSupportLibrary = false
@@ -66,4 +66,5 @@ dependencies {
     // Ultra-lean dependencies only: zero Compose/Material bloat for minimum RAM & APK size
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.recyclerview:recyclerview:1.3.2")
+    implementation("androidx.autofill:autofill:1.1.0")
 }

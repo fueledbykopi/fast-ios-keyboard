@@ -16,26 +16,37 @@ LANG_ID = 1
 LANG_EN = 2
 LANG_BOTH = 3
 
-# Only genuine high-frequency Indonesian chat/slang words missing or under-ranked in formal/subtitle corpora
+# High-frequency Indonesian chat/slang words missing or under-ranked in formal/subtitle corpora
 ID_SLANG_BOOST = {
-    "yg": 54000, "ga": 54000, "gak": 53500, "nggak": 51000, "gk": 48000,
-    "udah": 52000, "blm": 46000, "bgt": 49000, "bngt": 45000, "gmn": 46000,
-    "gimana": 51000, "kpn": 44000, "knp": 46000, "skrg": 47000, "dgn": 46000,
-    "tlg": 44000, "makasih": 51000, "mksih": 44000, "terimakasih": 49000,
-    "bsk": 43000, "kmrn": 43000, "gpp": 46000, "gapapa": 47000, "gakpapa": 44000,
-    "kalo": 51000, "krn": 44000, "tp": 47000, "jd": 46000, "jg": 47000,
-    "aja": 51000, "doang": 44000, "cuman": 44000, "pengen": 48000, "pingin": 43000,
-    "bikin": 49000, "liat": 47000, "denger": 44000, "cepet": 46000, "kenceng": 41000,
-    "mantap": 48000, "mantul": 41000, "keren": 49000, "santuy": 40000, "santai": 45000,
-    "ketawa": 47000, "ngakak": 46000, "ketemu": 48000, "kangen": 47000, "capek": 46000,
-    "laper": 44000, "ngantuk": 45000, "bosen": 43000, "kesel": 44000, "bener": 47000,
-    "emang": 47000, "kayaknya": 46000, "keknya": 43000, "sebenernya": 44000,
-    "ntar": 45000, "lgsg": 43000, "nyampe": 44000, "tungguin": 42000, "kirimin": 42000,
-    "kerjain": 42000, "ngetik": 43000, "temen": 46000, "hape": 42000, "duit": 45000,
-    "ongkir": 42000, "wa": 46000, "gw": 48000, "gue": 49000, "lo": 48000, "lu": 48000,
-    "km": 46000, "jgn": 46000, "utk": 45000, "dr": 45000, "sm": 44000, "org": 45000,
-    "bnyk": 43000, "dpt": 44000, "bkn": 43000, "syg": 43000, "kbr": 41000,
-    "selamat": 50000, "terima": 50000, "kasih": 51000, "banget": 52500, "sekarang": 50000,
+    "yg": 54000, "ga": 54000, "gak": 53500, "nggak": 51500, "enggak": 49000, "gk": 48000,
+    "udah": 52500, "blm": 46500, "bgt": 49500, "bngt": 45500, "gmn": 46500,
+    "gimana": 51500, "kpn": 44500, "knp": 46500, "skrg": 47500, "dgn": 46500,
+    "tlg": 44500, "makasih": 51500, "mksih": 44500, "terimakasih": 49500,
+    "bsk": 43500, "kmrn": 43500, "gpp": 46500, "gapapa": 47500, "gakpapa": 44500,
+    "kalo": 51500, "krn": 44500, "tp": 47500, "jd": 46500, "jg": 47500,
+    "aja": 51500, "doang": 44500, "cuman": 44500, "pengen": 48500, "pingin": 43500,
+    "bikin": 49500, "liat": 47500, "denger": 44500, "cepet": 46500, "kenceng": 41500,
+    "mantap": 48500, "mantul": 41500, "keren": 49500, "santuy": 40500, "santai": 45500,
+    "ketawa": 47500, "ngakak": 46500, "ketemu": 48500, "kangen": 47500, "capek": 46500,
+    "laper": 44500, "ngantuk": 45500, "bosen": 43500, "kesel": 44500, "bener": 47500,
+    "beneran": 45500, "emang": 47500, "kayaknya": 46500, "keknya": 43500, "sebenernya": 44500,
+    "soalnya": 47000, "bentar": 45500, "sebentar": 46500, "keliatan": 44000, "dibilang": 44000,
+    "ntar": 45500, "lgsg": 43500, "nyampe": 44500, "tungguin": 43000, "kirimin": 43000,
+    "kerjain": 43000, "bantuin": 44000, "cobain": 44000, "gokil": 42000, "wkwk": 46000,
+    "haha": 45000, "hehe": 42000, "ngetik": 43500, "temen": 46500, "hape": 42500, "duit": 45500,
+    "ongkir": 42500, "wa": 46500, "gw": 48500, "gue": 49500, "lo": 48500, "lu": 48500,
+    "km": 46500, "jgn": 46500, "utk": 45500, "dr": 45500, "sm": 44500, "org": 45500,
+    "bnyk": 43500, "dpt": 44500, "bkn": 43500, "syg": 43500, "kbr": 41500,
+    "selamat": 50500, "terima": 50500, "kasih": 51500, "banget": 52500, "sekarang": 50500,
+}
+
+EN_DAILY_BOOST = {
+    "dont": 49000, "cant": 47000, "wont": 45000, "im": 50000, "ive": 44000,
+    "youre": 45000, "theyre": 43000, "thats": 47000, "whats": 45000, "didnt": 46000,
+    "doesnt": 44000, "isnt": 43000, "wasnt": 42000, "wouldnt": 42000, "couldnt": 42000,
+    "shouldnt": 41000, "keyboard": 41000, "suggestion": 36000, "prediction": 34000,
+    "completion": 33000, "autofill": 32000, "clipboard": 36000, "settings": 38000,
+    "android": 38000, "iphone": 36000, "laugh": 44000, "laughing": 40000,
 }
 
 # Curated high-priority Indonesian & English conversational bigrams
@@ -116,11 +127,12 @@ def load_words():
                     freq = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 5000
                     add(w, freq, lang)
 
-    # 2. Genuine Indonesian daily chat slang boosts
+    # 2. Genuine Indonesian daily chat slang & English daily contraction boosts
     for w, freq in ID_SLANG_BOOST.items():
         add(w, freq, LANG_ID)
+    for w, freq in EN_DAILY_BOOST.items():
+        add(w, freq, LANG_EN)
 
-    # Ensure single-letter pronoun 'i' and 'a' exist for English bigrams
     words["i"] = [58000, LANG_EN]
     words["a"] = [58000, LANG_EN]
 

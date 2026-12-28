@@ -259,15 +259,26 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
     }
 
     /**
-     * Exact full-range prefix completion: scans the entire [lo, hi) prefix range reading only
-     * 2-byte freq + 1-byte lang (zero String allocations) and materializes Strings ONLY for top-K.
+     * Context-aware full-range prefix completion:
+     * - Scans the entire [lo, hi) prefix range reading only 2-byte freq + 1-byte lang
+     * - Boosts words that match a known bigram following `prevWordLower` (e.g. "terima k" -> "kasih", "thank y" -> "you")
      */
-    fun suggestPrefix(prefixLower: String, preferredLang: Int = 0, limit: Int = 5): List<ScoredWord> {
+    fun suggestPrefix(
+        prefixLower: String,
+        prevWordLower: String? = null,
+        preferredLang: Int = 0,
+        limit: Int = 5
+    ): List<ScoredWord> {
         if (buffer == null || wordCount == 0 || prefixLower.isEmpty()) return emptyList()
         val prefixBytes = prefixLower.toByteArray(StandardCharsets.UTF_8)
         val lo = prefixLowerBound(prefixBytes)
         val hi = prefixUpperBound(lo, prefixBytes)
         if (lo >= hi) return emptyList()
+
+        val contextNextIds = HashMap<Int, Int>()
+        if (!prevWordLower.isNullOrBlank()) {
+            collectBigramNextIds(prevWordLower, contextNextIds)
+        }
 
         val pLen = prefixBytes.size
         val topIds = IntArray(limit) { -1 }
@@ -275,11 +286,14 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         var count = 0
 
         for (idx in lo until hi) {
-            // Skip exact match (same length as prefix)
             if (readWordLen(idx) == pLen) continue
             var score = readFreq(idx)
             if (preferredLang != 0 && (readLang(idx) and preferredLang) != 0) {
                 score += 9000
+            }
+            val biFreq = contextNextIds[idx]
+            if (biFreq != null) {
+                score += 55_000 + (biFreq / 3)
             }
             if (count < limit || score > topScores[count - 1]) {
                 var pos = count - 1
@@ -304,6 +318,48 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
             results.add(ScoredWord(readWord(topIds[i]), topScores[i]))
         }
         return results
+    }
+
+    /**
+     * Missing-space word splitter (O(L log N), < 0.1 ms):
+     * Detects accidentally joined words like "mautanya" -> "mau tanya", "gakbisa" -> "gak bisa", "thankyou" -> "thank you".
+     */
+    fun suggestWordSplit(typedLower: String): ScoredWord? {
+        if (buffer == null || wordCount == 0 || typedLower.length < 5 || typedLower.length > 24) return null
+        var bestPhrase: String? = null
+        var bestScore = 0
+
+        for (split in 2..(typedLower.length - 2)) {
+            val left = typedLower.substring(0, split)
+            val right = typedLower.substring(split)
+            val leftId = findWordId(left)
+            if (leftId < 0) continue
+            val leftFreq = readFreq(leftId)
+            if (leftFreq < 18_000) continue
+
+            val rightId = findWordId(right)
+            if (rightId < 0) continue
+            val rightFreq = readFreq(rightId)
+            if (rightFreq < 18_000) continue
+
+            // Check if (left, right) is a known bigram for massive confidence boost
+            val nextMap = HashMap<Int, Int>()
+            collectBigramNextIds(left, nextMap)
+            val biFreq = nextMap[rightId]
+            val score = if (biFreq != null) {
+                125_000 + biFreq
+            } else if (leftFreq >= 32_000 && rightFreq >= 32_000) {
+                (leftFreq + rightFreq) / 2
+            } else {
+                0
+            }
+
+            if (score > bestScore) {
+                bestScore = score
+                bestPhrase = "$left $right"
+            }
+        }
+        return bestPhrase?.let { ScoredWord(it, bestScore) }
     }
 
     /**

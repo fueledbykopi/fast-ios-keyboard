@@ -146,6 +146,14 @@ class FastKeyboardDb(context: Context) :
         return out
     }
 
+    fun forgetUserWord(word: String) {
+        val clean = word.trim()
+        if (clean.isEmpty()) return
+        val db = writableDatabase
+        db.delete("user_words", "LOWER(word) = ?", arrayOf(clean.lowercase()))
+        db.delete("user_bigrams", "LOWER(next_word) = ? OR LOWER(prev_word) = ?", arrayOf(clean.lowercase(), clean.lowercase()))
+    }
+
     // ---------- CLIPBOARD (PIN + LARGE TEXT BANK) ----------
 
     fun addClipboardItem(text: String, pinned: Boolean = false, label: String = "") {
