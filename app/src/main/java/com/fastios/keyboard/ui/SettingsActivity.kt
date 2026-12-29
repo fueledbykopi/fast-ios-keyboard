@@ -63,9 +63,9 @@ class SettingsActivity : Activity() {
         }
         scroll.addView(root)
 
-        root.addView(makeHeading("FastIOS Keyboard v1.5.0", 22f))
+        root.addView(makeHeading("FastIOS Keyboard v1.6.0", 22f))
         root.addView(
-            makeSubtext("100% Offline • Context Prediction v2 • Typo & Sentence Repair v2 • Obsidian OLED Default • Tahan ☺ = Clipboard")
+            makeSubtext("100% Offline • Hybrid Neural LM (INT8) + Noisy-Channel • Fuzzy Prefix & Beam Search v3 • Obsidian OLED Default")
         )
 
         // --- SECTION 1: SETUP & TEST ---
@@ -90,7 +90,7 @@ class SettingsActivity : Activity() {
         root.addView(btnRow)
 
         root.addView(EditText(this).apply {
-            hint = "Tes di sini (ketik atau blok kalimat typo mis: saya mau makam / se lamat pagi)..."
+            hint = "Tes di sini (ketik skear / maumkn / atau blok: saya mau makam nasi)..."
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -112,13 +112,16 @@ class SettingsActivity : Activity() {
         // --- SECTION 3: SMART FEATURE TOGGLES (TRUE ZERO-OVERHEAD WHEN OFF) ---
         root.addView(makeSectionTitle("3. Enable / Disable Fitur (Matikan = Lebih Enteng)"))
         root.addView(makeSubtext("Setiap fitur yang dimatikan langsung berhenti berjalan (0 CPU/RAM/IPC ekstra)."))
-        root.addView(makeSwitchRow("Prediksi Konteks v2 (Trigram + Bigram + Skip)", "Tebak kata berikutnya dari 2 kata sebelumnya + lock bahasa (OFF = hemat IPC)", prefs.enableContextPrediction) {
+        root.addView(makeSwitchRow("Neural Context Engine (FNLM1 INT8)", "Model neural lokal konteks 6-kata untuk prediksi & re-ranking (OFF = tutup mmap & hemat RAM)", prefs.enableNeuralLm) {
+            prefs.enableNeuralLm = it
+        })
+        root.addView(makeSwitchRow("Prediksi Konteks (Trigram + Bigram + Topic)", "Tebak kata berikutnya, pembuka kalimat, & lock bahasa (OFF = hemat IPC)", prefs.enableContextPrediction) {
             prefs.enableContextPrediction = it
         })
-        root.addView(makeSwitchRow("Highlight / Selection Typo Repair v2", "Perbaiki kata/kalimat typo, real-word typo, & spasi terpotong saat diblok", prefs.enableSelectionRepair) {
+        root.addView(makeSwitchRow("Highlight / Selection Typo Repair v3", "Perbaiki kalimat typo, real-word typo kiri-kanan, & spasi terpotong saat diblok", prefs.enableSelectionRepair) {
             prefs.enableSelectionRepair = it
         })
-        root.addView(makeSwitchRow("Belajar dari Kata-Kata Saya", "Simpan kata & pola 3-kata pribadi secara instan (OFF = bebaskan cache RAM)", prefs.enableSelfLearning) {
+        root.addView(makeSwitchRow("Belajar dari Kata-Kata Saya (Anti-Typo)", "Simpan kata & pola 3-kata pribadi (kata asing butuh ≥2× pakai agar bebas typo)", prefs.enableSelfLearning) {
             prefs.enableSelfLearning = it
         })
         root.addView(makeSwitchRow("Clipboard Auto-Capture", "Tangkap otomatis teks yang di-copy (OFF = matikan listener clipboard)", prefs.enableClipboardCapture) {

@@ -126,19 +126,47 @@ EN_DAILY_BOOST = {
     "tbh": 45000, "ngl": 43500, "lol": 46500, "lmao": 44500, "omg": 45000, "asap": 43500,
 }
 
-# Words that dominate the Bandung restaurant review corpus and shouldn't hijack general chat n-grams
+# Words that dominate the Bandung restaurant review corpus or web-scraping forums
 NOISY_REVIEW_TOKENS = {
     "nya", "username", "anger", "bandung", "restoran", "resto", "pelayanan", "pelayan",
     "waiters", "waitress", "porsi", "suasana", "kuliner", "dago", "lembang", "braga",
     "riau", "pasteur", "ciumbuleuit", "kafe", "cafe", "prasmanan", "menu", "kasir",
+    # English forum/Craigslist scraping noise
+    "listing", "listings", "posted", "sitemap", "unsubscribe", "copyright", "disclaimer",
+    "permalink", "forum", "forums", "moderator", "thread", "threads", "faq", "rss",
+}
+
+ID_AFFIX_BOOST = {
+    "rumahnya": 45000, "harganya": 46500, "orangnya": 46500, "tempatnya": 46000,
+    "waktunya": 47000, "hasilnya": 46500, "masalahnya": 46500, "maksudnya": 47500,
+    "bedanya": 45500, "caranya": 47000, "jadinya": 47000, "akhirnya": 48000,
+    "awalnya": 46500, "biasanya": 48500, "katanya": 47500, "rasanya": 47000,
+    "kayaknya": 48000, "soalnya": 48500, "sebenarnya": 48000, "sebenernya": 46500,
+    "sepertinya": 47000, "kabarnya": 46500, "namanya": 47500, "nomornya": 46000,
+    "alamatnya": 45500, "linknya": 45500, "filenya": 45500, "chatnya": 45000,
+    "fotonya": 46000, "videonya": 45500, "aplikasinya": 45500, "keyboardnya": 45000,
+    "hpnya": 45000, "baterainya": 44500, "sinyalnya": 44500, "paketnya": 45500,
+    "bantuin": 46500, "kirimin": 46000, "tungguin": 45500, "kerjain": 45500,
+    "cobain": 46000, "cariin": 45000, "beliin": 45000, "bukain": 44500,
+    "balasin": 44500, "kabarin": 46500, "jelasin": 45500, "pastikan": 46500,
+    "pastiin": 45000, "ingetin": 45000, "biarin": 45500, "liatin": 45000,
+    "temenku": 45000, "rumahku": 45500, "menurutku": 47500, "menurutmu": 46000,
+    "setahuku": 45000, "seingatku": 44500, "sayangnya": 46000, "untungnya": 46000,
+    "makanya": 47500, "pokoknya": 47000, "intinya": 47500, "ternyata": 49000,
+    "padahal": 49000, "walaupun": 48000, "meskipun": 47500, "sehingga": 47500,
+    "makin": 48000, "semakin": 48000, "lumayan": 47500, "cukup": 48500,
+    "terlalu": 49000, "kurang": 49000, "hampir": 48000, "malah": 47500,
+    "malahan": 45000, "justru": 47500, "apalagi": 47500, "sekaligus": 45500,
 }
 
 CURATED_BIGRAMS = [
     # --- Everyday Indonesian conversational bigrams ---
     ("aku", "mau", 62000), ("aku", "lagi", 61000), ("aku", "udah", 60000), ("aku", "gak", 59000),
     ("aku", "juga", 58000), ("aku", "bisa", 57000), ("aku", "baru", 56000), ("aku", "belum", 56000),
+    ("aku", "kirim", 58000), ("aku", "coba", 57000), ("aku", "tunggu", 56000),
     ("saya", "mau", 62000), ("saya", "sudah", 60000), ("saya", "tidak", 60000), ("saya", "bisa", 59000),
     ("saya", "juga", 58000), ("saya", "lagi", 57000), ("saya", "belum", 57000), ("saya", "akan", 56000),
+    ("saya", "coba", 57000), ("saya", "kirim", 57000),
     ("kamu", "lagi", 62000), ("kamu", "udah", 61000), ("kamu", "mau", 60000), ("kamu", "bisa", 59000),
     ("kamu", "dimana", 58000), ("kamu", "sudah", 57000), ("kamu", "jangan", 56000),
     ("gue", "mau", 60000), ("gue", "lagi", 59000), ("gue", "udah", 59000), ("gue", "gak", 58000),
@@ -154,7 +182,7 @@ CURATED_BIGRAMS = [
     ("gimana", "kabarnya", 58000), ("gimana", "ya", 58000), ("gimana", "kalau", 57000), ("gimana", "kalo", 57000),
     ("hati", "hati", 60000), ("mau", "tanya", 61000), ("mau", "makan", 60000), ("mau", "bikin", 57000),
     ("mau", "coba", 57000), ("mau", "pergi", 56000), ("mau", "tidur", 56000), ("mau", "beli", 56000),
-    ("mau", "ke", 58000), ("mau", "pulang", 56000), ("mau", "ikut", 55000),
+    ("mau", "ke", 58000), ("mau", "pulang", 56000), ("mau", "ikut", 55000), ("mau", "cek", 59000),
     ("bisa", "ga", 60000), ("bisa", "gak", 60000), ("bisa", "banget", 58000), ("bisa", "tolong", 57000),
     ("bisa", "bantu", 57000), ("bisa", "jadi", 58000), ("bisa", "aja", 57000), ("bisa", "kok", 56000),
     ("tidak", "bisa", 62000), ("tidak", "ada", 61000), ("tidak", "tahu", 59000), ("tidak", "usah", 58000),
@@ -171,7 +199,7 @@ CURATED_BIGRAMS = [
     ("sudah", "selesai", 61000), ("sudah", "sampai", 59000), ("sudah", "bisa", 59000), ("sudah", "ada", 58000),
     ("belum", "bisa", 59000), ("belum", "ada", 59000), ("belum", "tahu", 58000), ("belum", "makan", 57000),
     ("lagi", "apa", 62000), ("lagi", "dimana", 60000), ("lagi", "di", 61000), ("lagi", "kerja", 58000),
-    ("lagi", "makan", 57000), ("lagi", "sibuk", 57000), ("lagi", "di", 60000), ("lagi", "jalan", 57000),
+    ("lagi", "makan", 57000), ("lagi", "sibuk", 57000), ("lagi", "jalan", 57000), ("lagi", "meeting", 58000),
     ("kalau", "bisa", 61000), ("kalau", "ada", 60000), ("kalau", "mau", 59000), ("kalau", "tidak", 58000),
     ("kalau", "sudah", 58000), ("kalau", "boleh", 57000),
     ("kalo", "bisa", 61000), ("kalo", "ada", 60000), ("kalo", "mau", 59000), ("kalo", "gak", 59000),
@@ -221,12 +249,13 @@ CURATED_BIGRAMS = [
     ("sounds", "good", 60000), ("feel", "like", 59000), ("pretty", "good", 58000),
     ("makes", "sense", 60000), ("late", "reply", 59000), ("few", "minutes", 59000),
     ("looking", "forward", 59000), ("forward", "to", 59000), ("sorry", "for", 60000),
+    ("from", "the", 60000), ("for", "you", 60000), ("with", "you", 60000), ("about", "it", 59000),
+    ("think", "about", 59000), ("talk", "to", 59000), ("wait", "for", 58000), ("work", "on", 58000),
     # --- Bilingual ID-EN daily chat bigrams ---
-    ("thanks", "ya", 60000), ("thank", "you", 64000), ("sorry", "baru", 59000), ("sorry", "ya", 59000),
-    ("udah", "update", 57000), ("bisa", "download", 57000), ("lagi", "meeting", 58000),
-    ("mau", "cek", 59000), ("tolong", "check", 57000), ("bentar", "lagi", 60000),
-    ("maaf", "telat", 58000), ("baru", "balas", 59000), ("baru", "baca", 58000),
-    ("nanti", "kabarin", 58000), ("aku", "kirim", 58000), ("bisa", "kirim", 58000),
+    ("thanks", "ya", 60000), ("sorry", "baru", 59000), ("sorry", "ya", 59000),
+    ("udah", "update", 57000), ("bisa", "download", 57000), ("tolong", "check", 57000),
+    ("bentar", "lagi", 60000), ("maaf", "telat", 58000), ("baru", "balas", 59000),
+    ("baru", "baca", 58000), ("nanti", "kabarin", 58000), ("bisa", "kirim", 58000),
     ("gimana", "nih", 58000), ("kayaknya", "sih", 57000), ("kayaknya", "gak", 58000),
     ("kayaknya", "bisa", 58000), ("makan", "siang", 60000), ("makan", "malam", 60000),
     ("sampai", "ketemu", 59000), ("ketemu", "lagi", 58000), ("ketemu", "besok", 57000),
@@ -324,7 +353,10 @@ CURATED_TRIGRAMS = [
     ("looking", "forward", "to", 60000), ("make", "me", "laugh", 58000),
     ("dont", "laugh", "at", 55000), ("it", "would", "be", 59000),
     ("that", "would", "be", 60000), ("there", "is", "no", 59000),
-    ("this", "is", "a", 59000),
+    ("this", "is", "a", 59000), ("one", "of", "the", 60000),
+    ("a", "lot", "of", 60000), ("going", "to", "be", 60000),
+    ("want", "to", "go", 59000), ("want", "to", "see", 59000),
+    ("need", "to", "do", 59000), ("have", "to", "go", 59000),
 ]
 
 VOWELS = set("aeiou")
@@ -380,6 +412,8 @@ def load_words():
 
     for w, freq in ID_SLANG_BOOST.items():
         add(w, freq, LANG_ID)
+    for w, freq in ID_AFFIX_BOOST.items():
+        add(w, freq, LANG_ID)
     for w, freq in EN_DAILY_BOOST.items():
         add(w, freq, LANG_EN)
 
@@ -400,7 +434,7 @@ def load_bigrams(word_to_id):
 
     for path, cap in [
         (os.path.join(EXTRA_DIR, "id_bigrams.txt"), 36000),
-        (os.path.join(EXTRA_DIR, "en_bigrams.txt"), 46000),
+        (os.path.join(EXTRA_DIR, "en_bigrams.txt"), 44000),
     ]:
         if os.path.isfile(path):
             with open(path, "r", encoding="utf-8") as f:
@@ -457,7 +491,7 @@ def build():
 
     skel_entries = []
     seen_skel = set()
-    for wid in by_freq[:22000]:
+    for wid in by_freq[:30000]:
         w = sorted_words[wid]
         sk = consonant_skeleton(w)
         if sk:
@@ -469,7 +503,7 @@ def build():
 
     del1_entries = []
     seen_del1 = set()
-    for wid in by_freq[:16000]:
+    for wid in by_freq[:25000]:
         w = sorted_words[wid]
         if len(w) < 3 or len(w) > 18:
             continue

@@ -337,6 +337,58 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         return results
     }
 
+    /**
+     * O(log N) Fuzzy Prefix Completion:
+     * Handles typos inside a partial word (e.g. "skear" -> "sekarang", "tommor" -> "tomorrow",
+     * "recie" -> "receive") by probing 1-transposition and 1-deletion prefix variants.
+     */
+    fun suggestFuzzyPrefix(
+        typedLower: String,
+        prevWordLower: String? = null,
+        prev2WordLower: String? = null,
+        preferredLang: Int = 0,
+        useContext: Boolean = true,
+        limit: Int = 4
+    ): List<ScoredWord> {
+        if (buffer == null || wordCount == 0 || typedLower.length !in 3..14) return emptyList()
+        val variants = LinkedHashSet<String>(16)
+        // 1. Adjacent transpositions (e.g. "skear" -> "sekar", "recie" -> "recei")
+        for (i in 0 until typedLower.length - 1) {
+            if (typedLower[i] != typedLower[i + 1]) {
+                val chars = typedLower.toCharArray()
+                val tmp = chars[i]
+                chars[i] = chars[i + 1]
+                chars[i + 1] = tmp
+                variants.add(String(chars))
+            }
+        }
+        // 2. Single-character deletions (e.g. "tommor" -> "tomor", "selaam" -> "selam")
+        if (typedLower.length >= 4) {
+            for (i in 1 until typedLower.length) {
+                variants.add(typedLower.removeRange(i, i + 1))
+            }
+        }
+
+        val bestMap = LinkedHashMap<String, Int>(limit * 3)
+        for (v in variants) {
+            val hits = suggestPrefix(v, prevWordLower, prev2WordLower, preferredLang, useContext, limit = 2)
+            for (h in hits) {
+                if (h.word == typedLower) continue
+                val existing = bestMap[h.word]
+                if (existing == null || h.score > existing) bestMap[h.word] = h.score
+            }
+        }
+        if (bestMap.isEmpty()) return emptyList()
+        return bestMap.entries
+            .sortedByDescending { it.value }
+            .take(limit)
+            .map { ScoredWord(it.key, it.value) }
+    }
+
+    /**
+     * Missing-space word split with typo-tolerant right half:
+     * Handles both exact ("maumakan" -> "mau makan") and typo'd ("maumkn" -> "mau makan", "thankyu" -> "thank you").
+     */
     fun suggestWordSplit(typedLower: String): ScoredWord? {
         if (buffer == null || wordCount == 0 || typedLower.length < 5 || typedLower.length > 24) return null
         var bestPhrase: String? = null
@@ -351,24 +403,40 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
             if (leftFreq < 18_000) continue
 
             val rightId = findWordId(right)
-            if (rightId < 0) continue
-            val rightFreq = readFreq(rightId)
-            if (rightFreq < 18_000) continue
-
-            val nextMap = HashMap<Int, Int>()
-            collectBigramNextIds(left, nextMap)
-            val biFreq = nextMap[rightId]
-            val score = if (biFreq != null) {
-                125_000 + biFreq
-            } else if (leftFreq >= 32_000 && rightFreq >= 32_000) {
-                (leftFreq + rightFreq) / 2
-            } else {
-                0
-            }
-
-            if (score > bestScore) {
-                bestScore = score
-                bestPhrase = "$left $right"
+            if (rightId >= 0) {
+                val rightFreq = readFreq(rightId)
+                if (rightFreq >= 18_000) {
+                    val nextMap = HashMap<Int, Int>()
+                    collectBigramNextIds(left, nextMap)
+                    val biFreq = nextMap[rightId]
+                    val score = if (biFreq != null) {
+                        125_000 + biFreq
+                    } else if (leftFreq >= 32_000 && rightFreq >= 32_000) {
+                        (leftFreq + rightFreq) / 2
+                    } else {
+                        0
+                    }
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestPhrase = "$left $right"
+                    }
+                }
+            } else if (leftFreq >= 36_000 && right.length in 2..12) {
+                // Typo-tolerant right half: check if right is 1-edit/skeleton of a strong bigram continuation of left
+                val nextWords = suggestNextWords(left, 6)
+                for (nw in nextWords) {
+                    val d = minOf(
+                        weightedDamerauDistance(right, nw.word, 3),
+                        if (nw.word.length > right.length) subsequenceCost(right, nw.word, 3) else 4
+                    )
+                    if (d in 1..3) {
+                        val score = 110_000 + nw.score - d * 8_000
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestPhrase = "$left ${nw.word}"
+                        }
+                    }
+                }
             }
         }
         return bestPhrase?.let { ScoredWord(it, bestScore) }

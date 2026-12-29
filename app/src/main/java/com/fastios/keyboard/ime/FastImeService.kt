@@ -81,6 +81,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
     // Cached pref flags (refreshed on onStartInputView so keystrokes do 0 SharedPreferences lookups)
     private var optContext: Boolean = true
+    private var optNeuralLm: Boolean = true
     private var optSelectionRepair: Boolean = true
     private var optLearning: Boolean = true
     private var optCapsLockHold: Boolean = true
@@ -115,6 +116,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
     private fun syncPrefsCache() {
         optContext = prefs.enableContextPrediction
+        optNeuralLm = prefs.enableNeuralLm
         optSelectionRepair = prefs.enableSelectionRepair
         optLearning = prefs.enableSelfLearning
         optCapsLockHold = prefs.enableCapsLockHold
@@ -143,7 +145,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         predictor = PredictionEngine(this, db)
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         syncPrefsCache()
-        predictor.reloadCachesAsync(optLearning)
+        predictor.reloadCachesAsync(optLearning, optNeuralLm)
         panels = PanelsController(
             context = this,
             db = db,
@@ -298,7 +300,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         exitInlineSearch()
         showPanel(PanelType.KEYS)
         applyCurrentTheme()
-        predictor.reloadCachesAsync(optLearning)
+        predictor.reloadCachesAsync(optLearning, optNeuralLm)
         if (optClipboardCapture) captureCurrentClipboard()
         refreshSuggestions()
         rootContainer?.requestApplyInsets()
@@ -603,28 +605,32 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             }
 
             KeyType.SPACE -> {
-                val (curr, prev, prev2) = if (optLearning || optContext) readWordContext(needContext = true) else Triple("", null, null)
-                if (optLearning && curr.isNotEmpty()) {
-                    predictor.learnWordAsync(curr, prev, prev2, true)
+                val ctx = if (optLearning || optContext) readWordContext(needContext = true) else WordContext("", null, null, emptyList(), false)
+                if (optLearning && ctx.curr.isNotEmpty()) {
+                    predictor.learnWordAsync(ctx.curr, ctx.prev, ctx.prev2, true, fromSuggestionTap = false)
                 }
                 lastDeletedUndo = ""
                 ic.commitText(" ", 1)
-                // Reuse context directly -> saves a full cross-process Binder IPC call!
-                val nextPrev = if (curr.isNotEmpty()) cleanToken(curr) else prev
-                val nextPrev2 = if (curr.isNotEmpty()) prev else prev2
-                refreshSuggestionsWithContext("", nextPrev, nextPrev2)
+                val endedSentence = ctx.curr.lastOrNull()?.let { it == '.' || it == '?' || it == '!' } == true || ctx.afterSentenceEnd
+                val nextPrev = if (ctx.curr.isNotEmpty()) cleanToken(ctx.curr) else ctx.prev
+                val nextPrev2 = if (ctx.curr.isNotEmpty()) ctx.prev else ctx.prev2
+                val nextWin = if (ctx.curr.isNotEmpty()) {
+                    val c = cleanToken(ctx.curr)?.lowercase()
+                    if (c != null) (listOf(c) + ctx.window).take(6) else ctx.window
+                } else ctx.window
+                refreshSuggestionsWithContext("", nextPrev, nextPrev2, nextWin, endedSentence)
             }
 
             KeyType.ENTER -> {
                 if (optLearning) {
-                    val (curr, prev, prev2) = readWordContext(needContext = true)
-                    if (curr.isNotEmpty()) {
-                        predictor.learnWordAsync(curr, prev, prev2, true)
+                    val ctx = readWordContext(needContext = true)
+                    if (ctx.curr.isNotEmpty()) {
+                        predictor.learnWordAsync(ctx.curr, ctx.prev, ctx.prev2, true, fromSuggestionTap = false)
                     }
                 }
                 lastDeletedUndo = ""
                 handleEnterKey(ic)
-                refreshSuggestionsWithContext("", null, null)
+                refreshSuggestionsWithContext("", null, null, emptyList(), true)
             }
 
             KeyType.CHAR -> {
@@ -722,24 +728,33 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         refreshSuggestions()
     }
 
-    // ---------- ZERO-ALLOCATION WORD CONTEXT PARSER & POOLED SUGGESTION BAR ----------
+    // ---------- ZERO-ALLOCATION 6-WORD CONTEXT PARSER & POOLED SUGGESTION BAR ----------
+
+    private data class WordContext(
+        val curr: String,
+        val prev: String?,
+        val prev2: String?,
+        val window: List<String>,
+        val afterSentenceEnd: Boolean
+    )
 
     private fun cleanToken(tok: String?): String? =
         tok?.trim(',', '.', '!', '?', ';', ':', '"', '\'', '(', ')')?.takeIf { it.isNotEmpty() }
 
     /**
      * Reverse char-scan parser (zero Regex / split allocations).
-     * When needContext is false (Context Prediction & Self-Learning both OFF), only fetches 40 chars and extracts curr.
+     * Extracts current word + up to 6 preceding lowercase words for FNLM1 Neural LM + sentence-boundary detection.
      */
-    private fun readWordContext(needContext: Boolean = optContext || optLearning): Triple<String, String?, String?> {
-        val ic = currentInputConnection ?: return Triple("", null, null)
-        val charLimit = if (needContext) 96 else 40
-        val before = ic.getTextBeforeCursor(charLimit, 0) ?: return Triple("", null, null)
+    private fun readWordContext(needContext: Boolean = optContext || optLearning): WordContext {
+        val ic = currentInputConnection ?: return WordContext("", null, null, emptyList(), false)
+        val charLimit = if (needContext) 140 else 40
+        val before = ic.getTextBeforeCursor(charLimit, 0) ?: return WordContext("", null, null, emptyList(), false)
         val len = before.length
-        if (len == 0) return Triple("", null, null)
+        if (len == 0) return WordContext("", null, null, emptyList(), true)
 
         var idx = len - 1
         val endsWithWs = before[idx].isWhitespace()
+        val endsWithNewline = before[idx] == '\n'
 
         var curr = ""
         if (!endsWithWs) {
@@ -748,21 +763,38 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             curr = before.subSequence(idx + 1, end).toString()
         }
 
-        if (!needContext) return Triple(curr, null, null)
+        if (!needContext) return WordContext(curr, null, null, emptyList(), false)
 
-        while (idx >= 0 && before[idx].isWhitespace()) idx--
-        if (idx < 0) return Triple(curr, null, null)
-        val prevEnd = idx + 1
-        while (idx >= 0 && !before[idx].isWhitespace()) idx--
-        val prev = cleanToken(before.subSequence(idx + 1, prevEnd).toString())
+        val window = ArrayList<String>(6)
+        var afterSentenceEnd = endsWithNewline
+        var firstPrevChecked = false
+        val maxWords = if (optNeuralLm) 6 else 2
 
-        while (idx >= 0 && before[idx].isWhitespace()) idx--
-        if (idx < 0) return Triple(curr, prev, null)
-        val prev2End = idx + 1
-        while (idx >= 0 && !before[idx].isWhitespace()) idx--
-        val prev2 = cleanToken(before.subSequence(idx + 1, prev2End).toString())
+        while (idx >= 0 && window.size < maxWords) {
+            while (idx >= 0 && before[idx].isWhitespace()) idx--
+            if (idx < 0) break
+            val tokEnd = idx + 1
+            if (!firstPrevChecked && endsWithWs) {
+                val lastChar = before[idx]
+                if (lastChar == '.' || lastChar == '?' || lastChar == '!') {
+                    afterSentenceEnd = true
+                }
+            }
+            firstPrevChecked = true
+            while (idx >= 0 && !before[idx].isWhitespace()) idx--
+            val cleaned = cleanToken(before.subSequence(idx + 1, tokEnd).toString())
+            if (cleaned != null) {
+                window.add(cleaned.lowercase())
+            }
+        }
 
-        return Triple(curr, prev, prev2)
+        return WordContext(
+            curr = curr,
+            prev = window.getOrNull(0),
+            prev2 = window.getOrNull(1),
+            window = window,
+            afterSentenceEnd = afterSentenceEnd && curr.isEmpty()
+        )
     }
 
     private fun refreshSuggestions() {
@@ -775,19 +807,25 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         if (optSelectionRepair && hasActiveSelection) {
             val selectedText = ic?.getSelectedText(0)?.toString()
             if (!selectedText.isNullOrBlank()) {
-                val (_, prev, prev2) = readWordContext(needContext = true)
-                val repairs = predictor.repairHighlightedText(selectedText, prev, prev2, limit = mode.count)
-                renderSuggestionChips(wrap, repairs, mode, theme, curr = "", prev = prev, prev2 = prev2)
+                val ctx = readWordContext(needContext = true)
+                val repairs = predictor.repairHighlightedText(selectedText, ctx.prev, ctx.prev2, useNeural = optNeuralLm, limit = mode.count)
+                renderSuggestionChips(wrap, repairs, mode, theme, curr = "", prev = ctx.prev, prev2 = ctx.prev2)
                 return
             }
         }
 
         // 2. Normal typing prediction / completion / typo repair
-        val (curr, prev, prev2) = readWordContext(needContext = optContext)
-        refreshSuggestionsWithContext(curr, prev, prev2)
+        val ctx = readWordContext(needContext = optContext)
+        refreshSuggestionsWithContext(ctx.curr, ctx.prev, ctx.prev2, ctx.window, ctx.afterSentenceEnd)
     }
 
-    private fun refreshSuggestionsWithContext(curr: String, prev: String?, prev2: String?) {
+    private fun refreshSuggestionsWithContext(
+        curr: String,
+        prev: String?,
+        prev2: String?,
+        contextWindow: List<String> = listOfNotNull(prev?.lowercase(), prev2?.lowercase()),
+        afterSentenceEnd: Boolean = false
+    ) {
         val wrap = suggestionContainer ?: return
         val theme = prefs.currentTheme()
         val mode = optSuggestionMode
@@ -796,8 +834,11 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             currentWord = curr,
             prevWord = prev,
             prev2Word = prev2,
+            contextWindow = contextWindow,
+            afterSentenceEnd = afterSentenceEnd,
             undoText = lastDeletedUndo.ifEmpty { null },
             useContext = optContext,
+            useNeural = optNeuralLm,
             useLearning = optLearning,
             limit = mode.count
         )
@@ -1071,7 +1112,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         ic.commitText(textToInsert, 1)
         val committed = item.insertText.trim()
         if (optLearning && !item.isShortcut) {
-            predictor.learnWordAsync(committed, prevWord, prev2Word, true)
+            predictor.learnWordAsync(committed, prevWord, prev2Word, true, fromSuggestionTap = true)
         }
         refreshSuggestionsWithContext("", cleanToken(committed) ?: prevWord, if (committed.isNotEmpty()) prevWord else prev2Word)
     }

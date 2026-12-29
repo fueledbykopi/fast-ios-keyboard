@@ -192,6 +192,10 @@ class ThemePrefs(context: Context) {
         get() = prefs.getBoolean("enable_context_prediction", true)
         set(value) = prefs.edit().putBoolean("enable_context_prediction", value).apply()
 
+    var enableNeuralLm: Boolean
+        get() = prefs.getBoolean("enable_neural_lm", true)
+        set(value) = prefs.edit().putBoolean("enable_neural_lm", value).apply()
+
     var enableSelectionRepair: Boolean
         get() = prefs.getBoolean("enable_selection_repair", true)
         set(value) = prefs.edit().putBoolean("enable_selection_repair", value).apply()
@@ -230,6 +234,7 @@ class ThemePrefs(context: Context) {
         .put("height_level", heightLevel)
         .put("bottom_padding_dp", bottomPaddingDp)
         .put("enable_context_prediction", enableContextPrediction)
+        .put("enable_neural_lm", enableNeuralLm)
         .put("enable_selection_repair", enableSelectionRepair)
         .put("enable_self_learning", enableSelfLearning)
         .put("enable_caps_lock_hold", enableCapsLockHold)
@@ -245,6 +250,7 @@ class ThemePrefs(context: Context) {
         if (obj.has("height_level")) heightLevel = obj.getInt("height_level")
         if (obj.has("bottom_padding_dp")) bottomPaddingDp = obj.getInt("bottom_padding_dp")
         if (obj.has("enable_context_prediction")) enableContextPrediction = obj.getBoolean("enable_context_prediction")
+        if (obj.has("enable_neural_lm")) enableNeuralLm = obj.getBoolean("enable_neural_lm")
         if (obj.has("enable_selection_repair")) enableSelectionRepair = obj.getBoolean("enable_selection_repair")
         if (obj.has("enable_self_learning")) enableSelfLearning = obj.getBoolean("enable_self_learning")
         if (obj.has("enable_caps_lock_hold")) enableCapsLockHold = obj.getBoolean("enable_caps_lock_hold")
