@@ -63,9 +63,9 @@ class SettingsActivity : Activity() {
         }
         scroll.addView(root)
 
-        root.addView(makeHeading("FastIOS Keyboard v1.4.0", 22f))
+        root.addView(makeHeading("FastIOS Keyboard v1.5.0", 22f))
         root.addView(
-            makeSubtext("100% Offline • Dark & iOS 26 Themes • Smart FKB3 Engine • True Zero-Overhead Toggles • Tahan ☺ = Clipboard")
+            makeSubtext("100% Offline • Context Prediction v2 • Typo & Sentence Repair v2 • Obsidian OLED Default • Tahan ☺ = Clipboard")
         )
 
         // --- SECTION 1: SETUP & TEST ---
@@ -90,29 +90,35 @@ class SettingsActivity : Activity() {
         root.addView(btnRow)
 
         root.addView(EditText(this).apply {
-            hint = "Tes di sini (ketik atau highlight kalimat typo mis: sya mau mkn bngtt)..."
+            hint = "Tes di sini (ketik atau blok kalimat typo mis: saya mau makam / se lamat pagi)..."
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(6) }
         })
 
-        // --- SECTION 2: SMART FEATURE TOGGLES (TRUE ZERO-OVERHEAD WHEN OFF) ---
-        root.addView(makeSectionTitle("2. Enable / Disable Fitur (Matikan = Lebih Enteng)"))
+        // --- SECTION 2: THEME PICKER (RIGHT BELOW TEST KEYBOARD!) ---
+        root.addView(makeSectionTitle("2. Tema Keyboard"))
+        themeStatusText = makeSubtext("Tema aktif: ${prefs.currentTheme().name}")
+        root.addView(themeStatusText)
+        for (preset in ThemePresets.presets) {
+            root.addView(makeOptionCard(preset.name, preset.bgColor) {
+                prefs.themeId = preset.id
+                themeStatusText.text = "Tema aktif: ${preset.name}"
+                Toast.makeText(this, "Tema diubah ke ${preset.name}", Toast.LENGTH_SHORT).show()
+            })
+        }
+
+        // --- SECTION 3: SMART FEATURE TOGGLES (TRUE ZERO-OVERHEAD WHEN OFF) ---
+        root.addView(makeSectionTitle("3. Enable / Disable Fitur (Matikan = Lebih Enteng)"))
         root.addView(makeSubtext("Setiap fitur yang dimatikan langsung berhenti berjalan (0 CPU/RAM/IPC ekstra)."))
-        root.addView(makeSwitchRow("Exact (x, y) Spatial Decoder", "Koreksi typo dari titik sentuh asli jempol (OFF = 0 alokasi koordinat)", prefs.enableSpatialDecoder) {
-            prefs.enableSpatialDecoder = it
-        })
-        root.addView(makeSwitchRow("Dynamic Hit-Box", "Perlebar area sentuh huruf berikutnya + awal kata (OFF = skip kalkulasi mask)", prefs.enableDynamicHitbox) {
-            prefs.enableDynamicHitbox = it
-        })
-        root.addView(makeSwitchRow("Prediksi Konteks (Trigram & Bigram)", "Tebak kata berikutnya dari 2 kata sebelumnya (OFF = hemat IPC & lookup)", prefs.enableContextPrediction) {
+        root.addView(makeSwitchRow("Prediksi Konteks v2 (Trigram + Bigram + Skip)", "Tebak kata berikutnya dari 2 kata sebelumnya + lock bahasa (OFF = hemat IPC)", prefs.enableContextPrediction) {
             prefs.enableContextPrediction = it
         })
-        root.addView(makeSwitchRow("Highlight / Selection Typo Repair", "Perbaiki kata/kalimat typo yang diblok (OFF = 0 Beam Search)", prefs.enableSelectionRepair) {
+        root.addView(makeSwitchRow("Highlight / Selection Typo Repair v2", "Perbaiki kata/kalimat typo, real-word typo, & spasi terpotong saat diblok", prefs.enableSelectionRepair) {
             prefs.enableSelectionRepair = it
         })
-        root.addView(makeSwitchRow("Belajar dari Kata-Kata Saya", "Simpan kata & pola 3-kata pribadi (OFF = bebaskan cache RAM & 0 SQLite)", prefs.enableSelfLearning) {
+        root.addView(makeSwitchRow("Belajar dari Kata-Kata Saya", "Simpan kata & pola 3-kata pribadi secara instan (OFF = bebaskan cache RAM)", prefs.enableSelfLearning) {
             prefs.enableSelfLearning = it
         })
         root.addView(makeSwitchRow("Clipboard Auto-Capture", "Tangkap otomatis teks yang di-copy (OFF = matikan listener clipboard)", prefs.enableClipboardCapture) {
@@ -128,8 +134,8 @@ class SettingsActivity : Activity() {
             prefs.keyBorders = it
         })
 
-        // --- SECTION 3: SUGGESTION COUNT (3 - 6 WORDS) ---
-        root.addView(makeSectionTitle("3. Jumlah & Gaya Bar Suggestion (3–6 Kata)"))
+        // --- SECTION 4: SUGGESTION COUNT (3 - 6 WORDS) ---
+        root.addView(makeSectionTitle("4. Jumlah & Gaya Bar Suggestion (3–6 Kata)"))
         sugModeStatusText = makeSubtext("Aktif: ${prefs.suggestionMode.label}")
         root.addView(sugModeStatusText)
         for (mode in SuggestionMode.entries) {
@@ -140,8 +146,8 @@ class SettingsActivity : Activity() {
             })
         }
 
-        // --- SECTION 4: KEY LAYOUT STYLE (4 VARIATIONS) ---
-        root.addView(makeSectionTitle("4. Variasi Key Layout"))
+        // --- SECTION 5: KEY LAYOUT STYLE (4 VARIATIONS) ---
+        root.addView(makeSectionTitle("5. Variasi Key Layout"))
         layoutStatusText = makeSubtext("Layout aktif: ${prefs.keyLayoutStyle.label}")
         root.addView(layoutStatusText)
         for (style in KeyLayoutStyle.entries) {
@@ -149,18 +155,6 @@ class SettingsActivity : Activity() {
                 prefs.keyLayoutStyle = style
                 layoutStatusText.text = "Layout aktif: ${style.label}"
                 Toast.makeText(this, "Layout diubah ke ${style.label}", Toast.LENGTH_SHORT).show()
-            })
-        }
-
-        // --- SECTION 5: THEME PICKER (DARK & iOS 26 INSPIRED ONLY) ---
-        root.addView(makeSectionTitle("5. Tema Keyboard (Dark & iOS 26 Inspired)"))
-        themeStatusText = makeSubtext("Tema aktif: ${prefs.currentTheme().name}")
-        root.addView(themeStatusText)
-        for (preset in ThemePresets.presets) {
-            root.addView(makeOptionCard(preset.name, preset.bgColor) {
-                prefs.themeId = preset.id
-                themeStatusText.text = "Tema aktif: ${preset.name}"
-                Toast.makeText(this, "Tema diubah ke ${preset.name}", Toast.LENGTH_SHORT).show()
             })
         }
 

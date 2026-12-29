@@ -35,16 +35,16 @@ import com.fastios.keyboard.data.EmojiRepository
 import com.fastios.keyboard.data.FastKeyboardDb
 import com.fastios.keyboard.dict.PredictionEngine
 import com.fastios.keyboard.dict.SuggestionItem
-import com.fastios.keyboard.dict.TapPoint
 import com.fastios.keyboard.theme.SuggestionMode
 import com.fastios.keyboard.theme.ThemePrefs
 import com.fastios.keyboard.ui.SettingsActivity
 
 /**
- * FastIOS Keyboard InputMethodService (v1.3.0):
- * - 100% clean full-width top suggestion bar (3 / 4 / 5 / 6 compact / 6 scroll / 6 two-row)
- * - Clipboard & Settings moved neatly inside the ☺ Unified Drawer (+ long-press ☺ -> Clipboard)
- * - Exact (x, y) Spatial Touch Decoder + FKB3 Trigrams + Beam Search Highlight/Selection Typo Repair
+ * FastIOS Keyboard InputMethodService (v1.5.0):
+ * - 100% clean full-width pooled suggestion bar (0 View allocations per tap)
+ * - Context Prediction v2 (Interpolated Trigram + Bigram + Skip-Bigram + 2-Word Language Lock)
+ * - Typo & Highlight/Selection Repair v2 (Real-Word Typo Repair + Accidental-Space Merge)
+ * - Clipboard & Settings inside ☺ Unified Drawer (+ long-press ☺ -> Clipboard)
  * - 1,852 Unicode CLDR ID+EN emojis (lazy-loaded) + Google Inline Autofill
  */
 class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
@@ -80,8 +80,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
     private var hasActiveSelection: Boolean = false
 
     // Cached pref flags (refreshed on onStartInputView so keystrokes do 0 SharedPreferences lookups)
-    private var optSpatial: Boolean = true
-    private var optDynamicHitbox: Boolean = true
     private var optContext: Boolean = true
     private var optSelectionRepair: Boolean = true
     private var optLearning: Boolean = true
@@ -104,9 +102,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
     private var pooledPrev: String? = null
     private var pooledPrev2: String? = null
 
-    // Exact (x, y) tap coordinates for the active word (unused when optSpatial == false)
-    private val currentWordTaps = ArrayList<TapPoint>(24)
-
     private var clipboardManager: ClipboardManager? = null
     private var clipListenerRegistered: Boolean = false
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
@@ -119,8 +114,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun syncPrefsCache() {
-        optSpatial = prefs.enableSpatialDecoder
-        optDynamicHitbox = prefs.enableDynamicHitbox
         optContext = prefs.enableContextPrediction
         optSelectionRepair = prefs.enableSelectionRepair
         optLearning = prefs.enableSelfLearning
@@ -128,7 +121,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         optClipboardCapture = prefs.enableClipboardCapture
         optInlineAutofill = prefs.enableInlineAutofill
         optSuggestionMode = prefs.suggestionMode
-        if (!optSpatial) currentWordTaps.clear()
         syncClipboardListener()
     }
 
@@ -157,12 +149,10 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             db = db,
             emojiRepo = emojiRepo,
             onCommitText = { text ->
-                currentWordTaps.clear()
                 currentInputConnection?.commitText(text, 1)
                 if (inlineSearchMode == InlineSearchMode.NONE) refreshSuggestions()
             },
             onEmojiPicked = { emoji ->
-                currentWordTaps.clear()
                 currentInputConnection?.commitText(emoji, 1)
                 try { db.recordEmojiUsage(emoji) } catch (_: Throwable) {}
             },
@@ -254,8 +244,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
                 style = prefs.keyLayoutStyle,
                 borders = prefs.keyBorders,
                 heightDp = prefs.keyHeightDp(),
-                dynamicHitbox = optDynamicHitbox,
-                spatialDecoder = optSpatial,
                 capsLockHold = optCapsLockHold
             )
             setKeyboardState(layoutMode, shiftState)
@@ -306,7 +294,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         layoutMode = LayoutMode.ALPHA
         lastDeletedUndo = ""
         hasActiveSelection = false
-        currentWordTaps.clear()
         clearAutofillStrip()
         exitInlineSearch()
         showPanel(PanelType.KEYS)
@@ -334,7 +321,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         if (!optSelectionRepair) return
 
         if (nowSelected || wasSelected) {
-            currentWordTaps.clear()
             if (inlineSearchMode == InlineSearchMode.NONE && !hasActiveAutofill) {
                 refreshSuggestions()
             }
@@ -355,7 +341,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
-        currentWordTaps.clear()
         hasActiveSelection = false
         clearAutofillStrip()
         exitInlineSearch()
@@ -404,8 +389,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             style = prefs.keyLayoutStyle,
             borders = prefs.keyBorders,
             heightDp = prefs.keyHeightDp(),
-            dynamicHitbox = optDynamicHitbox,
-            spatialDecoder = optSpatial,
             capsLockHold = optCapsLockHold
         )
         keyboardView?.setKeyboardState(layoutMode, shiftState)
@@ -453,7 +436,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
         inlineSearchMode = mode
         inlineSearchQuery.setLength(0)
-        keyboardView?.setLikelyNextCharMask(0)
 
         topBar?.visibility = View.GONE
         searchSlot.removeAllViews()
@@ -541,7 +523,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
     // ---------- KEYBOARD CALLBACKS ----------
 
-    override fun onKeyPress(key: KeySpec, tapPoint: TapPoint?) {
+    override fun onKeyPress(key: KeySpec) {
         if (inlineSearchMode != InlineSearchMode.NONE) {
             when (key.type) {
                 KeyType.SHIFT -> handleShiftTap()
@@ -612,11 +594,9 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
                 lastDeletedUndo = ""
                 val selected = if (hasActiveSelection) ic.getSelectedText(0) else null
                 if (!selected.isNullOrEmpty()) {
-                    currentWordTaps.clear()
                     hasActiveSelection = false
                     ic.commitText("", 1)
                 } else {
-                    if (currentWordTaps.isNotEmpty()) currentWordTaps.removeAt(currentWordTaps.size - 1)
                     ic.deleteSurroundingText(1, 0)
                 }
                 refreshSuggestions()
@@ -627,7 +607,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
                 if (optLearning && curr.isNotEmpty()) {
                     predictor.learnWordAsync(curr, prev, prev2, true)
                 }
-                currentWordTaps.clear()
                 lastDeletedUndo = ""
                 ic.commitText(" ", 1)
                 // Reuse context directly -> saves a full cross-process Binder IPC call!
@@ -643,7 +622,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
                         predictor.learnWordAsync(curr, prev, prev2, true)
                     }
                 }
-                currentWordTaps.clear()
                 lastDeletedUndo = ""
                 handleEnterKey(ic)
                 refreshSuggestionsWithContext("", null, null)
@@ -651,11 +629,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
             KeyType.CHAR -> {
                 lastDeletedUndo = ""
-                if (optSpatial && tapPoint != null && key.output.length == 1 && key.output[0].isLetter()) {
-                    if (currentWordTaps.size < 26) currentWordTaps.add(tapPoint)
-                } else if (currentWordTaps.isNotEmpty()) {
-                    currentWordTaps.clear()
-                }
                 ic.commitText(key.output, 1)
                 if (shiftState == ShiftState.SHIFTED) {
                     shiftState = ShiftState.OFF
@@ -690,7 +663,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
     override fun onCursorMove(deltaSteps: Int) {
         if (inlineSearchMode != InlineSearchMode.NONE) return
-        currentWordTaps.clear()
         val ic = currentInputConnection ?: return
         val keyCode = if (deltaSteps > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
         val count = kotlin.math.abs(deltaSteps).coerceAtMost(6)
@@ -706,7 +678,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             inlineSearchHolder?.updateQuery("")
             return
         }
-        currentWordTaps.clear()
         val ic = currentInputConnection ?: return
         val selected = if (hasActiveSelection) ic.getSelectedText(0) else null
         if (!selected.isNullOrEmpty()) {
@@ -743,11 +714,9 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         val ic = currentInputConnection ?: return
         val selected = if (hasActiveSelection) ic.getSelectedText(0) else null
         if (!selected.isNullOrEmpty()) {
-            currentWordTaps.clear()
             hasActiveSelection = false
             ic.commitText("", 1)
         } else {
-            if (currentWordTaps.isNotEmpty()) currentWordTaps.removeAt(currentWordTaps.size - 1)
             ic.deleteSurroundingText(1, 0)
         }
         refreshSuggestions()
@@ -806,7 +775,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         if (optSelectionRepair && hasActiveSelection) {
             val selectedText = ic?.getSelectedText(0)?.toString()
             if (!selectedText.isNullOrBlank()) {
-                if (optDynamicHitbox) keyboardView?.setLikelyNextCharMask(0)
                 val (_, prev, prev2) = readWordContext(needContext = true)
                 val repairs = predictor.repairHighlightedText(selectedText, prev, prev2, limit = mode.count)
                 renderSuggestionChips(wrap, repairs, mode, theme, curr = "", prev = prev, prev2 = prev2)
@@ -814,7 +782,7 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
             }
         }
 
-        // 2. Normal typing prediction / completion / spatial typo
+        // 2. Normal typing prediction / completion / typo repair
         val (curr, prev, prev2) = readWordContext(needContext = optContext)
         refreshSuggestionsWithContext(curr, prev, prev2)
     }
@@ -824,23 +792,11 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
         val theme = prefs.currentTheme()
         val mode = optSuggestionMode
 
-        if (optSpatial) {
-            if (curr.length != currentWordTaps.size) {
-                currentWordTaps.clear()
-            }
-        }
-
-        if (optDynamicHitbox) {
-            keyboardView?.setLikelyNextCharMask(predictor.likelyNextCharMask(curr, prev, optContext))
-        }
-
         val items = predictor.suggest(
             currentWord = curr,
             prevWord = prev,
             prev2Word = prev2,
             undoText = lastDeletedUndo.ifEmpty { null },
-            tapPoints = if (optSpatial && currentWordTaps.size == curr.length && curr.isNotEmpty()) currentWordTaps else null,
-            useSpatial = optSpatial,
             useContext = optContext,
             useLearning = optLearning,
             limit = mode.count
@@ -1091,7 +1047,6 @@ class FastImeService : InputMethodService(), KeyboardCanvasView.Listener {
 
     private fun applySuggestion(item: SuggestionItem, currentWord: String, prevWord: String?, prev2Word: String?) {
         val ic = currentInputConnection ?: return
-        currentWordTaps.clear()
 
         if (item.isUndo) {
             ic.commitText(item.insertText, 1)

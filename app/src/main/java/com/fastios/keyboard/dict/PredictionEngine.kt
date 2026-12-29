@@ -16,11 +16,11 @@ data class SuggestionItem(
 )
 
 /**
- * FKB3 Prediction Engine (v1.3.0):
- * - Exact (x, y) Spatial Touch-Coordinate decoding
- * - 2-Word Context Trigrams + User-Learned Trigrams + Backoff Smoothing
- * - Beam Search (width 6) Selection/Highlight Typo Repair for both single words and full sentences
- * - All smart features individually toggleable via Settings flags
+ * FKB3 Prediction Engine v2 (v1.5.0):
+ * - Context Prediction v2: Interpolated Trigram + Bigram + Skip-Bigram + 2-Word Language Lock + Instant RAM Learning
+ * - Typo Repair v2: Phonetic + Double-Letter + Shorthand/Common-Typo Map + Word-Split
+ * - Highlight / Selection Repair v2: Beam Search with Real-Word Typo Repair ("saya mau makam" -> "saya mau makan")
+ *   and Accidental-Space Merge ("se lamat pa gi" -> "selamat pagi")
  */
 class PredictionEngine(
     context: Context,
@@ -31,8 +31,8 @@ class PredictionEngine(
     private val ioExecutor = Executors.newSingleThreadExecutor()
 
     private val userWords = ConcurrentHashMap<String, Int>()
-    private val userBigrams = ConcurrentHashMap<String, List<Pair<String, Int>>>()
-    private val userTrigrams = ConcurrentHashMap<String, List<Pair<String, Int>>>()
+    private val userBigrams = ConcurrentHashMap<String, MutableList<Pair<String, Int>>>()
+    private val userTrigrams = ConcurrentHashMap<String, MutableList<Pair<String, Int>>>()
     private val shortcuts = ConcurrentHashMap<String, String>()
 
     fun reloadCachesAsync(learningEnabled: Boolean = true) {
@@ -44,11 +44,11 @@ class PredictionEngine(
 
                 val loadedBigrams = db.loadTopUserBigrams(1500)
                 userBigrams.clear()
-                userBigrams.putAll(loadedBigrams)
+                for ((k, v) in loadedBigrams) userBigrams[k] = v.toMutableList()
 
                 val loadedTrigrams = db.loadTopUserTrigrams(1500)
                 userTrigrams.clear()
-                userTrigrams.putAll(loadedTrigrams)
+                for ((k, v) in loadedTrigrams) userTrigrams[k] = v.toMutableList()
             } else {
                 // Free RAM immediately when Self-Learning is disabled!
                 userWords.clear()
@@ -64,6 +64,10 @@ class PredictionEngine(
         }
     }
 
+    /**
+     * Instant In-RAM Session Learning: updates userWords, userBigrams, and userTrigrams in memory
+     * immediately so the keyboard adapts within the very same sentence, while persisting async to SQLite.
+     */
     fun learnWordAsync(word: String, prevWord: String?, prev2Word: String?, enabled: Boolean) {
         if (!enabled) return
         val clean = word.trim()
@@ -72,11 +76,37 @@ class PredictionEngine(
         if (userWords.size < 2500 || current > 0) {
             userWords[clean] = current + 1
         }
+        if (!prevWord.isNullOrBlank() && prevWord.length <= 48) {
+            val p1 = prevWord.lowercase()
+            bumpInMemoryNgram(userBigrams, p1, clean)
+            if (!prev2Word.isNullOrBlank() && prev2Word.length <= 48) {
+                bumpInMemoryNgram(userTrigrams, "${prev2Word.lowercase()} $p1", clean)
+            }
+        }
         ioExecutor.execute {
             try {
                 db.recordWord(clean, prevWord, prev2Word)
             } catch (_: Throwable) {
             }
+        }
+    }
+
+    private fun bumpInMemoryNgram(
+        map: ConcurrentHashMap<String, MutableList<Pair<String, Int>>>,
+        key: String,
+        nextWord: String
+    ) {
+        val list = map.getOrPut(key) { ArrayList(4) }
+        synchronized(list) {
+            val idx = list.indexOfFirst { it.first.equals(nextWord, ignoreCase = true) }
+            if (idx >= 0) {
+                val prev = list[idx]
+                list[idx] = prev.first to (prev.second + 1)
+            } else {
+                list.add(nextWord to 1)
+            }
+            list.sortByDescending { it.second }
+            if (list.size > 6) list.removeAt(list.size - 1)
         }
     }
 
@@ -87,6 +117,7 @@ class PredictionEngine(
         while (iter.hasNext()) {
             if (iter.next().equals(clean, ignoreCase = true)) iter.remove()
         }
+        userBigrams.remove(clean.lowercase())
         ioExecutor.execute {
             try {
                 db.forgetUserWord(clean)
@@ -95,25 +126,15 @@ class PredictionEngine(
         }
     }
 
-    /**
-     * Returns 26-bit mask of likely next letters:
-     * - Mid-word: top 4 letters continuing `currentWord`
-     * - Right after Space (currentWord empty): first letters of top bigram/trigram next words!
-     */
-    fun likelyNextCharMask(currentWord: String, prevWord: String? = null, useContext: Boolean = true): Int {
-        val lower = currentWord.lowercase()
-        if (lower.isNotEmpty()) {
-            return mmapDict.getLikelyNextCharMask(lower)
+    /** 2-Word Bilingual Context Lock: determines if recent 1-2 words are ID or EN. */
+    private fun detectPreferredLang(prevLower: String?, prev2Lower: String?): Int {
+        val l1 = if (prevLower != null) mmapDict.getWordLang(prevLower) else 0
+        val l2 = if (prev2Lower != null) mmapDict.getWordLang(prev2Lower) else 0
+        if (l1 == MmapDictionary.LANG_ID || l1 == MmapDictionary.LANG_EN) {
+            return l1
         }
-        if (useContext && !prevWord.isNullOrBlank()) {
-            val prevLower = prevWord.lowercase()
-            var mask = 0
-            for (b in mmapDict.suggestNextWords(prevLower, 4)) {
-                val first = b.word.firstOrNull()?.lowercaseChar() ?: continue
-                val c = first - 'a'
-                if (c in 0..25) mask = mask or (1 shl c)
-            }
-            return mask
+        if (l2 == MmapDictionary.LANG_ID || l2 == MmapDictionary.LANG_EN) {
+            return l2
         }
         return 0
     }
@@ -134,8 +155,6 @@ class PredictionEngine(
         prevWord: String?,
         prev2Word: String? = null,
         undoText: String? = null,
-        tapPoints: List<TapPoint>? = null,
-        useSpatial: Boolean = true,
         useContext: Boolean = true,
         useLearning: Boolean = true,
         limit: Int = 4
@@ -156,11 +175,7 @@ class PredictionEngine(
         val lower = currentWord.lowercase()
         val prevLower = if (useContext) prevWord?.lowercase()?.takeIf { it.isNotEmpty() } else null
         val prev2Lower = if (useContext) prev2Word?.lowercase()?.takeIf { it.isNotEmpty() } else null
-
-        val preferredLang = if (useContext && prevLower != null) {
-            val l = mmapDict.getWordLang(prevLower)
-            if (l == MmapDictionary.LANG_ID || l == MmapDictionary.LANG_EN) l else 0
-        } else 0
+        val preferredLang = if (useContext) detectPreferredLang(prevLower, prev2Lower) else 0
 
         // 1. Text Shortcuts
         if (lower.isNotEmpty() && shortcuts.isNotEmpty()) {
@@ -193,11 +208,12 @@ class PredictionEngine(
             }
         }
 
-        // 2. Active Word: Contractions + Exact Prefix Completion + Word Split + Spatial/SymSpell Typos
+        // 2. Active Word: Contractions + Common Shorthand/Typo + Prefix Completion + Word Split + Smart Typos
         if (lower.isNotEmpty()) {
             val merged = LinkedHashMap<String, Int>(limit * 3)
 
-            CONTRACTIONS[lower]?.let { merged[it] = 280_000 }
+            CONTRACTIONS[lower]?.let { merged[it] = 285_000 }
+            COMMON_TYPO_OR_SHORTHAND[lower]?.let { merged[it] = 245_000 }
 
             if (useLearning && userWords.isNotEmpty()) {
                 for ((w, freq) in userWords) {
@@ -210,7 +226,6 @@ class PredictionEngine(
             val prefixHits = mmapDict.suggestPrefix(lower, prevLower, prev2Lower, preferredLang, useContext, limit + 3)
             for (m in prefixHits) {
                 val displayWord = CONTRACTIONS[m.word] ?: m.word
-                // Exact prefix completion gets strong base (140,000) so real completions outrank weak typos
                 val score = 140_000 + m.score
                 val prev = merged[displayWord]
                 if (prev == null || score > prev) merged[displayWord] = score
@@ -222,16 +237,14 @@ class PredictionEngine(
 
             if (!knownExact && lower.length >= 5) {
                 mmapDict.suggestWordSplit(lower)?.let { split ->
-                    val splitScore = 155_000 + split.score
+                    val splitScore = 158_000 + split.score
                     val prev = merged[split.word]
                     if (prev == null || splitScore > prev) merged[split.word] = splitScore
                 }
             }
 
-            // Run typo engine when word is unknown or we still need more suggestions
             if (lower.length >= 2 && (merged.size < limit || !knownExact)) {
                 val maxCost = if (lower.length <= 4) 5 else 7
-                val activeTaps = if (useSpatial) tapPoints else null
 
                 if (useLearning && userWords.isNotEmpty()) {
                     for ((w, freq) in userWords) {
@@ -239,7 +252,7 @@ class PredictionEngine(
                         if (wl == lower || merged.containsKey(w)) continue
                         if (wl.length < lower.length - 2 || wl.length > lower.length + 4) continue
                         val subCost = if (wl.length > lower.length) mmapDict.subsequenceCost(lower, wl, maxCost) else maxCost + 1
-                        val editCost = mmapDict.weightedDamerauDistance(lower, wl, minOf(maxCost, subCost - 1), activeTaps)
+                        val editCost = mmapDict.weightedDamerauDistance(lower, wl, minOf(maxCost, subCost - 1))
                         val best = minOf(subCost, editCost)
                         if (best in 1..maxCost) {
                             merged[w] = (120_000 + freq * 400) / (best + 1)
@@ -247,14 +260,12 @@ class PredictionEngine(
                     }
                 }
 
-                // If NO prefix completions exist (genuine typo like "ktwa" or "lauhf"), boost typos to top;
-                // if prefix completions exist (e.g. "sela" -> "selamat"), keep typos competitive only for very strong 1-edit fixes (e.g. "sya" -> "saya")
                 val typoBase = when {
                     !knownExact && prefixHits.isEmpty() -> 150_000
                     !knownExact -> 82_000
                     else -> 25_000
                 }
-                for (f in mmapDict.suggestSmartTypos(lower, prevLower, prev2Lower, preferredLang, activeTaps, useContext, limit + 3)) {
+                for (f in mmapDict.suggestSmartTypos(lower, prevLower, prev2Lower, preferredLang, useContext, limit + 3)) {
                     val displayWord = CONTRACTIONS[f.word] ?: f.word
                     val typoScore = typoBase + f.score
                     val existing = merged[displayWord]
@@ -277,49 +288,68 @@ class PredictionEngine(
             return out
         }
 
-        // 3. Next-Word Prediction after Space (Zero-SQLite! Uses in-memory cache + mmap FKB3)
+        // 3. Context Prediction v2 after Space: Interpolated Trigram + Bigram + Skip-Bigram + User + Language Lock
         if (useContext && prevLower != null) {
-            val seen = HashSet<String>(limit * 2)
+            val scored = LinkedHashMap<String, Int>(limit * 3)
+            val displayCase = HashMap<String, String>(limit * 3)
+
+            fun addCandidate(raw: String, delta: Int) {
+                val dw = CONTRACTIONS[raw.lowercase()] ?: raw
+                val key = dw.lowercase()
+                if (key == prevLower && key != "sama" && key != "hati") return
+                displayCase.putIfAbsent(key, dw)
+                scored[key] = (scored[key] ?: 0) + delta
+            }
 
             if (prev2Lower != null) {
                 if (useLearning) {
                     val uTri = userTrigrams["$prev2Lower $prevLower"]
                     if (uTri != null) {
-                        for ((w3, _) in uTri) {
-                            if (out.size >= limit) break
-                            if (seen.add(w3.lowercase())) {
-                                out.add(SuggestionItem(w3, "$w3 ", false))
-                            }
+                        synchronized(uTri) {
+                            for ((w3, f) in uTri) addCandidate(w3, 145_000 + minOf(f, 30) * 900)
                         }
                     }
                 }
-                for (t in mmapDict.suggestTrigrams(prev2Lower, prevLower, limit)) {
-                    if (out.size >= limit) break
-                    val dw = CONTRACTIONS[t.word] ?: t.word
-                    if (seen.add(dw.lowercase())) {
-                        out.add(SuggestionItem(dw, "$dw ", false))
-                    }
+                for (t in mmapDict.suggestTrigrams(prev2Lower, prevLower, limit + 2)) {
+                    addCandidate(t.word, 120_000 + t.score)
                 }
             }
 
             if (useLearning) {
                 val uBi = userBigrams[prevLower]
                 if (uBi != null) {
-                    for ((nextW, _) in uBi) {
-                        if (out.size >= limit) break
-                        if (seen.add(nextW.lowercase())) {
-                            out.add(SuggestionItem(nextW, "$nextW ", false))
-                        }
+                    synchronized(uBi) {
+                        for ((nextW, f) in uBi) addCandidate(nextW, 90_000 + minOf(f, 30) * 600)
                     }
                 }
             }
 
-            for (b in mmapDict.suggestNextWords(prevLower, limit)) {
-                if (out.size >= limit) break
-                val dw = CONTRACTIONS[b.word] ?: b.word
-                if (seen.add(dw.lowercase())) {
-                    out.add(SuggestionItem(dw, "$dw ", false))
+            val fkbBigrams = mmapDict.suggestNextWords(prevLower, limit + 3)
+            for (b in fkbBigrams) {
+                addCandidate(b.word, 75_000 + b.score)
+            }
+
+            // Skip-Bigram fallback (w_{-2} -> w) if prevLower is a proper noun / rare word with <2 bigram hits
+            if (prev2Lower != null && fkbBigrams.size < 2) {
+                for (sb in mmapDict.suggestNextWords(prev2Lower, limit + 2)) {
+                    addCandidate(sb.word, 42_000 + sb.score / 2)
                 }
+            }
+
+            // Apply 2-word language-lock bonus so same-language continuations stay cohesive
+            if (preferredLang != 0) {
+                for (key in scored.keys.toList()) {
+                    val wl = mmapDict.getWordLang(key.replace("'", ""))
+                    if (wl != 0 && (wl and preferredLang) != 0) {
+                        scored[key] = (scored[key] ?: 0) + 12_000
+                    }
+                }
+            }
+
+            for ((key, _) in scored.entries.sortedByDescending { it.value }) {
+                if (out.size >= limit) break
+                val dw = displayCase[key] ?: key
+                out.add(SuggestionItem(dw, "$dw ", false))
             }
 
             val fallbacks = if (preferredLang == MmapDictionary.LANG_EN) {
@@ -329,7 +359,7 @@ class PredictionEngine(
             }
             for (fb in fallbacks) {
                 if (out.size >= limit) break
-                if (fb != prevLower && seen.add(fb)) {
+                if (fb != prevLower && !scored.containsKey(fb)) {
                     out.add(SuggestionItem(fb, "$fb ", false))
                 }
             }
@@ -338,7 +368,7 @@ class PredictionEngine(
         return out
     }
 
-    // ---------- BEAM SEARCH SELECTION / HIGHLIGHT TYPO REPAIR ----------
+    // ---------- BEAM SEARCH v2 SELECTION / HIGHLIGHT TYPO REPAIR ----------
 
     private data class BeamState(
         val words: List<String>,
@@ -348,8 +378,53 @@ class PredictionEngine(
     )
 
     /**
-     * Repairs highlighted text (1 typo word OR a full multi-word typo sentence).
-     * Preserves punctuation, capitalization, numbers, @mentions, and URLs.
+     * Pre-pass Accidental-Space Merge:
+     * Merges adjacent tokens like ("se", "lamat") -> "selamat" or ("pa", "gi") -> "pagi"
+     * when their concatenation is a high-frequency word and at least one part is unknown/rare.
+     */
+    private fun mergeAccidentalSpaces(rawParts: List<String>): Pair<List<String>, Boolean> {
+        if (rawParts.size < 2) return rawParts to false
+        val out = ArrayList<String>(rawParts.size)
+        var mergedAny = false
+        var i = 0
+        while (i < rawParts.size) {
+            if (i + 1 < rawParts.size) {
+                val (lp1, c1, tp1) = splitPunctuation(rawParts[i])
+                val (lp2, c2, tp2) = splitPunctuation(rawParts[i + 1])
+                if (tp1.isEmpty() && lp2.isEmpty() &&
+                    c1.isNotEmpty() && c2.isNotEmpty() &&
+                    c1.all { it.isLetter() } && c2.all { it.isLetter() } &&
+                    c1.length + c2.length in 4..18
+                ) {
+                    val l1 = c1.lowercase()
+                    val l2 = c2.lowercase()
+                    val f1 = mmapDict.getWordFreq(l1)
+                    val f2 = mmapDict.getWordFreq(l2)
+                    // Only merge if at least one piece is NOT a strong standalone word
+                    if (f1 < 22_000 || f2 < 22_000) {
+                        val combined = l1 + l2
+                        val fComb = mmapDict.getWordFreq(combined)
+                        if (fComb >= 28_000 && fComb > maxOf(f1, f2)) {
+                            out.add("$lp1${applyCase(c1, combined)}$tp2")
+                            mergedAny = true
+                            i += 2
+                            continue
+                        }
+                    }
+                }
+            }
+            out.add(rawParts[i])
+            i++
+        }
+        return out to mergedAny
+    }
+
+    /**
+     * Repairs highlighted text (1 typo word OR a full multi-word typo sentence):
+     * - Handles accidental-space merges ("se lamat pa gi" -> "selamat pagi")
+     * - Handles real-word context typos ("saya mau makam" -> "saya mau makan")
+     * - Handles missing-space splits ("maumakan" -> "mau makan")
+     * - Preserves punctuation, capitalization, numbers, @mentions, and URLs.
      */
     fun repairHighlightedText(
         selectedText: String,
@@ -362,7 +437,8 @@ class PredictionEngine(
 
         val leadWs = selectedText.takeWhile { it.isWhitespace() }
         val trailWs = selectedText.takeLastWhile { it.isWhitespace() }
-        val rawParts = trimmed.split(Regex("\\s+"))
+        val initialParts = trimmed.split(Regex("\\s+"))
+        val (rawParts, mergedSpaces) = mergeAccidentalSpaces(initialParts)
 
         // Case 1: Single highlighted word -> return top `limit` accurate fixes
         if (rawParts.size == 1) {
@@ -371,14 +447,16 @@ class PredictionEngine(
             val lower = core.lowercase()
             val prevL = prevWord?.lowercase()
             val prev2L = prev2Word?.lowercase()
-            val prefLang = if (prevL != null) mmapDict.getWordLang(prevL) else 0
+            val prefLang = detectPreferredLang(prevL, prev2L)
 
             val cands = LinkedHashMap<String, Int>()
-            CONTRACTIONS[lower]?.let { cands[it] = 240_000 }
+            if (mergedSpaces) cands[lower] = 260_000
+            CONTRACTIONS[lower]?.let { cands[it] = 250_000 }
+            COMMON_TYPO_OR_SHORTHAND[lower]?.let { cands[it] = 240_000 }
             if (!mmapDict.isKnownWord(lower) && lower.length >= 5) {
-                mmapDict.suggestWordSplit(lower)?.let { cands[it.word] = 160_000 + it.score }
+                mmapDict.suggestWordSplit(lower)?.let { cands[it.word] = 175_000 + it.score }
             }
-            for (f in mmapDict.suggestSmartTypos(lower, prevL, prev2L, prefLang, null, true, limit + 2)) {
+            for (f in mmapDict.suggestSmartTypos(lower, prevL, prev2L, prefLang, true, limit + 2)) {
                 val dw = CONTRACTIONS[f.word] ?: f.word
                 if (!cands.containsKey(dw)) cands[dw] = f.score
             }
@@ -389,7 +467,7 @@ class PredictionEngine(
                 .map { (w, _) ->
                     val formatted = applyCase(core, w)
                     SuggestionItem(
-                        display = formatted,
+                        display = if (mergedSpaces) "✨ $formatted" else formatted,
                         insertText = "$leadWs$leadP$formatted$trailP$trailWs",
                         replaceCurrentWord = false,
                         isSelectionRepair = true
@@ -397,20 +475,19 @@ class PredictionEngine(
                 }
         }
 
-        // Case 2: Multi-word highlighted sentence -> Beam Search (width 6) combining typo + bigram + trigram + language consistency
+        // Case 2: Multi-word highlighted sentence -> Beam Search v2 (width 6)
         if (rawParts.size > 20) return emptyList()
 
         val initWords = buildList {
             if (!prev2Word.isNullOrBlank()) add(prev2Word.lowercase())
             if (!prevWord.isNullOrBlank()) add(prevWord.lowercase())
         }
-        val initLang = prevWord?.lowercase()?.let { mmapDict.getWordLang(it) } ?: 0
+        val initLang = detectPreferredLang(prevWord?.lowercase(), prev2Word?.lowercase())
         var beam = listOf(BeamState(initWords, emptyList(), 0L, initLang))
-        var anyChanged = false
+        var anyChanged = mergedSpaces
 
         for (rawTok in rawParts) {
             val (leadP, core, trailP) = splitPunctuation(rawTok)
-            // Preserve URLs, @mentions, numbers, or non-letter tokens untouched
             val skipToken = core.length < 2 ||
                 rawTok.startsWith("@") ||
                 rawTok.startsWith("http") ||
@@ -430,31 +507,43 @@ class PredictionEngine(
             val isKnown = mmapDict.isKnownWord(lower) || userWords.containsKey(core)
             val wordFreq = mmapDict.getWordFreq(lower)
 
-            // Gather top candidates for this token
             val tokenCands = ArrayList<Pair<String, Int>>(6)
-            if (CONTRACTIONS.containsKey(lower)) {
-                tokenCands.add(CONTRACTIONS[lower]!! to 110_000)
+            CONTRACTIONS[lower]?.let {
+                tokenCands.add(it to 125_000)
                 anyChanged = true
             }
+            COMMON_TYPO_OR_SHORTHAND[lower]?.let {
+                tokenCands.add(it to 118_000)
+                anyChanged = true
+            }
+
             if (isKnown && wordFreq >= 12_000) {
-                // Strong known word: keep itself as top option, plus top 1 context typo just in case
-                tokenCands.add(lower to (95_000 + wordFreq))
-            } else {
-                // Unknown or rare word -> likely typo!
-                if (!isKnown && lower.length >= 5) {
-                    mmapDict.suggestWordSplit(lower)?.let {
-                        tokenCands.add(it.word to (95_000 + it.score))
+                // Keep original strong word at full score
+                tokenCands.add(lower to (100_000 + wordFreq))
+                // Real-Word Typo Repair: also consider top 2 1-edit neighbors with a penalty
+                // so they ONLY win if Bigram/Trigram context strongly proves a real-word typo (e.g. "mau makam" -> "mau makan")!
+                for (nb in mmapDict.suggestRealWordNeighbors(lower, limit = 2)) {
+                    if (tokenCands.none { it.first == nb.word }) {
+                        tokenCands.add(nb.word to (74_000 + nb.score))
                         anyChanged = true
                     }
                 }
-                val fuzzy = mmapDict.suggestSmartTypos(lower, null, null, 0, null, false, 4)
+            } else {
+                if (!isKnown && lower.length >= 5) {
+                    mmapDict.suggestWordSplit(lower)?.let {
+                        tokenCands.add(it.word to (105_000 + it.score))
+                        anyChanged = true
+                    }
+                }
+                val fuzzy = mmapDict.suggestSmartTypos(lower, null, null, 0, false, 4)
                 for (f in fuzzy) {
                     val dw = CONTRACTIONS[f.word] ?: f.word
-                    tokenCands.add(dw to (60_000 + f.score))
-                    anyChanged = true
+                    if (tokenCands.none { it.first == dw }) {
+                        tokenCands.add(dw to (68_000 + f.score))
+                        anyChanged = true
+                    }
                 }
-                // Keep original as fallback with low score in case it's a proper noun
-                tokenCands.add(lower to (if (isKnown) 45_000 + wordFreq else 15_000))
+                tokenCands.add(lower to (if (isKnown) 48_000 + wordFreq else 15_000))
             }
 
             val nextBeam = ArrayList<BeamState>(beam.size * tokenCands.size)
@@ -468,15 +557,15 @@ class PredictionEngine(
                     var transition = 0L
                     if (p1 != null) {
                         val bf = mmapDict.getBigramFreq(p1, candFirstWord)
-                        if (bf > 0) transition += 42_000L + bf
+                        if (bf > 0) transition += 48_000L + bf
                         if (p2 != null) {
                             val tf = mmapDict.getTrigramFreq(p2, p1, candFirstWord)
-                            if (tf > 0) transition += 75_000L + tf
+                            if (tf > 0) transition += 82_000L + tf
                         }
                     }
                     val cLang = mmapDict.getWordLang(candLastWord)
                     if (st.langHint != 0 && cLang != 0 && (st.langHint and cLang) != 0) {
-                        transition += 10_000L
+                        transition += 12_000L
                     }
                     val nextLang = if (cLang == MmapDictionary.LANG_ID || cLang == MmapDictionary.LANG_EN) cLang else st.langHint
                     val formatted = "$leadP${applyCase(core, candWord)}$trailP"
@@ -533,6 +622,20 @@ class PredictionEngine(
             "wasnt" to "wasn't", "werent" to "weren't",
             "wouldnt" to "wouldn't", "couldnt" to "couldn't", "shouldnt" to "shouldn't",
             "havent" to "haven't", "hasnt" to "hasn't"
+        )
+
+        private val COMMON_TYPO_OR_SHORTHAND = mapOf(
+            // Indonesian daily shorthands / frequent typos (non-autocorrect suggestions)
+            "sy" to "saya", "sya" to "saya", "kmu" to "kamu", "tdk" to "tidak",
+            "mkn" to "makan", "krj" to "kerja", "skrg" to "sekarang", "gmn" to "gimana",
+            "knp" to "kenapa", "dmn" to "dimana", "blm" to "belum", "udh" to "udah",
+            "bngtt" to "banget", "bgt" to "banget", "ktwa" to "ketawa", "tlg" to "tolong",
+            "mksih" to "makasih", "bsk" to "besok", "kmrn" to "kemarin", "lgsg" to "langsung",
+            // English frequent typos
+            "teh" to "the", "recieve" to "receive", "definately" to "definitely",
+            "tommorow" to "tomorrow", "seperate" to "separate", "occured" to "occurred",
+            "becuase" to "because", "wich" to "which", "thier" to "their", "freind" to "friend",
+            "lauhf" to "laugh", "wierd" to "weird", "untill" to "until", "beleive" to "believe"
         )
     }
 }

@@ -9,16 +9,13 @@ import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
 import kotlin.math.abs
 
-/** Normalized keyboard tap coordinate in QWERTY grid units (row 0..2, col 0..9). */
-data class TapPoint(val row: Float, val col: Float)
-
 /**
- * FKB3 Zero-heap-copy memory-mapped binary dictionary:
+ * FKB3 Zero-heap-copy memory-mapped binary dictionary (v1.5.0):
  * - O(log N) context-aware prefix completion (boosted by Bigram + Trigram)
  * - O(log M) Bigram & O(log T) Trigram (2-word context) lookup
- * - O(log S) Consonant Skeleton + O(log D) SymSpell Delete-1 lookup
- * - Exact (x, y) Spatial Touch-Coordinate scoring + 2D QWERTY Damerau-Levenshtein
- * - Missing-space word split + 26-bit Dynamic Hit-Box mask
+ * - O(log S) Consonant Skeleton + O(log D) SymSpell Delete-1 lookup + Real-Word Neighbor lookup
+ * - Phonetic + Double-Letter + 2D QWERTY Weighted Damerau-Levenshtein
+ * - Missing-space word split
  */
 class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : Closeable {
 
@@ -266,47 +263,6 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         return lo
     }
 
-    fun getLikelyNextCharMask(prefixLower: String): Int {
-        val buf = buffer ?: return 0
-        if (wordCount == 0 || prefixLower.isEmpty()) return 0
-        val prefixBytes = prefixLower.toByteArray(StandardCharsets.UTF_8)
-        val lo = prefixLowerBound(prefixBytes)
-        val hi = prefixUpperBound(lo, prefixBytes)
-        if (lo >= hi) return 0
-
-        val charScores = IntArray(26)
-        val pLen = prefixBytes.size
-        val step = if (hi - lo > 1200) (hi - lo) / 1200 else 1
-        var idx = lo
-        while (idx < hi) {
-            val relOff = buf.getInt(wordOffsetsPos + idx * 4)
-            val pos = stringPoolPos + relOff
-            val len = buf.get(pos).toInt() and 0xFF
-            if (len > pLen) {
-                val nextCh = (buf.get(pos + 1 + pLen).toInt() and 0xFF) - 'a'.code
-                if (nextCh in 0..25) {
-                    val f = readFreq(idx)
-                    if (f > charScores[nextCh]) charScores[nextCh] = f
-                }
-            }
-            idx += step
-        }
-
-        var mask = 0
-        repeat(4) {
-            var bestC = -1
-            var bestS = 2000
-            for (c in 0 until 26) {
-                if ((mask and (1 shl c)) == 0 && charScores[c] > bestS) {
-                    bestS = charScores[c]
-                    bestC = c
-                }
-            }
-            if (bestC >= 0) mask = mask or (1 shl bestC)
-        }
-        return mask
-    }
-
     fun suggestPrefix(
         prefixLower: String,
         prevWordLower: String? = null,
@@ -419,7 +375,7 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
     }
 
     /**
-     * FKB3 hybrid typo engine with optional Exact (x, y) Spatial Touch-Coordinate scoring.
+     * FKB3 hybrid typo engine (v1.5.0):
      * Fast path uses O(log N) Consonant Skeleton + SymSpell Delete-1 indexes; only falls back to
      * bounded high-frequency bucket scan if needed.
      */
@@ -428,7 +384,6 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         prevWordLower: String?,
         prev2WordLower: String?,
         preferredLang: Int,
-        tapPoints: List<TapPoint>? = null,
         useContext: Boolean = true,
         limit: Int = 6
     ): List<ScoredWord> {
@@ -468,7 +423,6 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
             }
         }
 
-        val validTaps = if (tapPoints != null && tapPoints.size == typedLower.length) tapPoints else null
         val maxCost = when {
             typedLower.length <= 3 -> 4
             typedLower.length <= 5 -> 6
@@ -478,7 +432,7 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         val results = ArrayList<ScoredWord>(limit + 1)
 
         for (wid in candidateIds) {
-            scoreAndInsertCandidate(wid, typedLower, stretched, validTaps, maxCost, preferredLang, biNextIds, triNextIds, limit, results)
+            scoreAndInsertCandidate(wid, typedLower, stretched, maxCost, preferredLang, biNextIds, triNextIds, limit, results)
         }
 
         // Bounded fallback scan only when hash indexes did not already produce strong matches
@@ -498,7 +452,7 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
                         if (freq < 6_000) continue
                         val candLen = readWordLen(wid)
                         if (candLen < typedLen - 2 || candLen > typedLen + 4) continue
-                        scoreAndInsertCandidate(wid, typedLower, stretched, validTaps, maxCost, preferredLang, biNextIds, triNextIds, limit, results)
+                        scoreAndInsertCandidate(wid, typedLower, stretched, maxCost, preferredLang, biNextIds, triNextIds, limit, results)
                         if (++scanned >= 600) break
                     }
                 }
@@ -508,11 +462,38 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         return results
     }
 
+    /**
+     * Ultra-fast O(log D) 1-edit neighbor lookup for Real-Word Typo Repair in Beam Search v2
+     * (e.g. "makam" -> "makan", "form" -> "from", "teh" -> "the").
+     */
+    fun suggestRealWordNeighbors(wordLower: String, limit: Int = 3): List<ScoredWord> {
+        if (buffer == null || wordCount == 0 || wordLower.length !in 3..16) return emptyList()
+        val candidateIds = HashSet<Int>(24)
+        collectHashTableMatches(del1Pos, del1Count, fnv1a64(wordLower), maxHits = 8, out = candidateIds)
+        for (i in wordLower.indices) {
+            val d1 = wordLower.removeRange(i, i + 1)
+            val exactId = findWordId(d1)
+            if (exactId >= 0) candidateIds.add(exactId)
+            collectHashTableMatches(del1Pos, del1Count, fnv1a64(d1), maxHits = 6, out = candidateIds)
+        }
+        val out = ArrayList<ScoredWord>(limit + 1)
+        for (wid in candidateIds) {
+            val freq = readFreq(wid)
+            if (freq < 22_000) continue
+            val cand = readWord(wid)
+            if (cand == wordLower || abs(cand.length - wordLower.length) > 1) continue
+            val dist = weightedDamerauDistance(wordLower, cand, 3)
+            if (dist in 1..3) {
+                insertTopK(out, ScoredWord(cand, freq - dist * 4_000), limit)
+            }
+        }
+        return out
+    }
+
     private fun scoreAndInsertCandidate(
         wid: Int,
         typedLower: String,
         stretched: String,
-        tapPoints: List<TapPoint>?,
         maxCost: Int,
         preferredLang: Int,
         biNextIds: Map<Int, Int>,
@@ -533,12 +514,12 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         }
 
         if (abs(cand.length - typedLower.length) <= 2) {
-            val ec = weightedDamerauDistance(typedLower, cand, bestCost - 1, tapPoints)
+            val ec = weightedDamerauDistance(typedLower, cand, bestCost - 1)
             if (ec < bestCost) bestCost = ec
         }
 
         if (typedLower.length >= 4 && cand.length > typedLower.length && cand.length <= typedLower.length + 5) {
-            val pd = weightedDamerauDistance(typedLower, cand.substring(0, typedLower.length), minOf(3, bestCost - 2), tapPoints)
+            val pd = weightedDamerauDistance(typedLower, cand.substring(0, typedLower.length), minOf(3, bestCost - 2))
             if (pd <= 3) {
                 val cc = pd + 2
                 if (cc < bestCost) bestCost = cc
@@ -551,15 +532,15 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         var score = (freq * 10) / (bestCost * bestCost + 3)
 
         if (preferredLang != 0 && (readLang(wid) and preferredLang) != 0) {
-            score += 9_000
+            score += 11_000
         }
         val biFreq = biNextIds[wid]
         if (biFreq != null) {
-            score += 36_000 + (biFreq / 4)
+            score += 38_000 + (biFreq / 4)
         }
         val triFreq = triNextIds[wid]
         if (triFreq != null) {
-            score += 65_000 + (triFreq / 2)
+            score += 68_000 + (triFreq / 2)
         }
 
         if (results.size < limit || score > results.last().score) {
@@ -720,14 +701,15 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
     }
 
     /**
-     * Weighted Damerau-Levenshtein with optional Exact (x, y) Spatial Touch-Coordinate costing.
-     * When tapPoints[i-1] is very close to target key b[j-1], substitution cost drops to 1!
+     * Weighted Damerau-Levenshtein with:
+     * - 2D QWERTY neighbor costs
+     * - Phonetic ID-EN similarity (f<->p<->v, k<->c<->q, s<->z, i<->y, u<->o)
+     * - Double-letter discount (tommorow -> tomorrow, bngttt -> banget)
      */
     fun weightedDamerauDistance(
         a: String,
         b: String,
-        maxCost: Int,
-        tapPoints: List<TapPoint>? = null
+        maxCost: Int
     ): Int {
         val m = a.length
         val n = b.length
@@ -740,25 +722,22 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
 
         for (i in 1..m) {
             val ai = a[i - 1]
-            val tap = tapPoints?.getOrNull(i - 1)
-            dpCurr[0] = dpPrev1[0] + if (isVowel(ai)) 2 else 4
+            val aIsRepeat = i > 1 && ai == a[i - 2]
+            dpCurr[0] = dpPrev1[0] + if (aIsRepeat) 1 else if (isVowel(ai)) 2 else 4
             var rowMin = dpCurr[0]
 
             for (j in 1..n) {
                 val bj = b[j - 1]
-                val subCost = if (ai == bj) {
-                    0
-                } else if (tap != null) {
-                    spatialSubCost(tap, bj)
-                } else {
-                    when {
-                        areQwertyNeighbors(ai, bj) -> 2
-                        areQwertyNear(ai, bj) -> 3
-                        else -> 4
-                    }
+                val bIsRepeat = j > 1 && bj == b[j - 2]
+                val subCost = when {
+                    ai == bj -> 0
+                    arePhoneticSimilar(ai, bj) -> 2
+                    areQwertyNeighbors(ai, bj) -> 2
+                    areQwertyNear(ai, bj) -> 3
+                    else -> 4
                 }
-                val delCost = if (isVowel(ai)) 2 else 4
-                val insCost = if (isVowel(bj)) 2 else 4
+                val delCost = if (aIsRepeat) 1 else if (isVowel(ai)) 2 else 4
+                val insCost = if (bIsRepeat) 1 else if (isVowel(bj)) 2 else 4
 
                 var best = minOf(
                     dpPrev1[j] + delCost,
@@ -791,17 +770,20 @@ class MmapDictionary(context: Context, assetName: String = "dict_id_en.bin") : C
         return dpPrev1[n]
     }
 
-    private fun spatialSubCost(tap: TapPoint, targetChar: Char): Int {
-        val pos = KEY_POS[targetChar] ?: return 4
-        val dr = tap.row - pos.first
-        val dc = tap.col - pos.second
-        val distSq = dr * dr + dc * dc
-        return when {
-            distSq <= 0.72f -> 1 // thumb landed right on the border of targetChar!
-            distSq <= 1.65f -> 2 // adjacent key
-            distSq <= 4.20f -> 3 // near key
-            else -> 4
-        }
+    private fun arePhoneticSimilar(a: Char, b: Char): Boolean = when (a) {
+        'f' -> b == 'p' || b == 'v'
+        'p' -> b == 'f' || b == 'b'
+        'v' -> b == 'f'
+        'k' -> b == 'c' || b == 'q'
+        'c' -> b == 'k' || b == 's'
+        'q' -> b == 'k'
+        's' -> b == 'z' || b == 'c'
+        'z' -> b == 's'
+        'i' -> b == 'y'
+        'y' -> b == 'i'
+        'u' -> b == 'o'
+        'o' -> b == 'u'
+        else -> false
     }
 
     private fun insertTopK(list: ArrayList<ScoredWord>, item: ScoredWord, k: Int) {

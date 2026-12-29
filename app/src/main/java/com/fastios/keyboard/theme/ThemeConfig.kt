@@ -55,20 +55,37 @@ data class KeyboardTheme(
 
 object ThemePresets {
 
-    const val ID_IOS26_LIQUID_DARK = "ios26_dark"
     const val ID_IOS26_OBSIDIAN = "ios26_obsidian"
-    const val ID_IOS26_TITANIUM = "ios26_titanium"
-    const val ID_IOS26_MIDNIGHT = "ios26_midnight"
-    const val ID_IOS26_VELVET = "ios26_velvet"
+    const val ID_IOS26_LIQUID_DARK = "ios26_dark"
     const val ID_IOS_DARK = "ios_dark"
-    const val ID_FAST_BLACK = "fast_black"
-    const val ID_FAST_DARK = "fast_dark"
     const val ID_CARBON_STEALTH = "carbon_stealth"
-    const val ID_MOCHA_ESPRESSO = "mocha_espresso"
-    const val ID_CYBER_EMERALD = "cyber_emerald"
 
     val presets: List<KeyboardTheme> = listOf(
-        // --- LATEST iOS 26 INSPIRED DARK / BLACK THEMES ---
+        // 1. DEFAULT: iOS 26 Obsidian Black (OLED)
+        KeyboardTheme(
+            id = ID_IOS26_OBSIDIAN,
+            name = "iOS 26 Obsidian Black (OLED)",
+            isFastMode = false,
+            bgColor = Color.parseColor("#000000"),
+            topBarBg = Color.parseColor("#08080A"),
+            topBarDivider = Color.parseColor("#18FFFFFF"),
+            keyBg = Color.parseColor("#1C1C1E"),
+            keyFg = Color.parseColor("#FFFFFF"),
+            keyPressedBg = Color.parseColor("#323236"),
+            actionKeyBg = Color.parseColor("#121214"),
+            actionKeyFg = Color.parseColor("#D1D1D6"),
+            enterKeyBg = Color.parseColor("#0A84FF"),
+            enterKeyFg = Color.parseColor("#FFFFFF"),
+            keyShadowColor = Color.TRANSPARENT,
+            popupBg = Color.parseColor("#2C2C2E"),
+            popupFg = Color.parseColor("#FFFFFF"),
+            chipBg = Color.parseColor("#161618"),
+            chipFg = Color.parseColor("#F2F2F7"),
+            cornerRadiusDp = 8.5f,
+            keyStrokeColor = Color.parseColor("#24FFFFFF"),
+            enterCornerRadiusDp = 18f
+        ),
+        // 2. iOS 26 Liquid Glass Dark
         KeyboardTheme(
             id = ID_IOS26_LIQUID_DARK,
             name = "iOS 26 Liquid Glass Dark",
@@ -93,101 +110,7 @@ object ThemePresets {
             keyStrokeColor = Color.parseColor("#2AFFFFFF"),
             enterCornerRadiusDp = 18f
         ),
-        KeyboardTheme(
-            id = ID_IOS26_OBSIDIAN,
-            name = "iOS 26 Obsidian Black (OLED)",
-            isFastMode = false,
-            bgColor = Color.parseColor("#000000"),
-            topBarBg = Color.parseColor("#08080A"),
-            topBarDivider = Color.parseColor("#18FFFFFF"),
-            keyBg = Color.parseColor("#1C1C1E"),
-            keyFg = Color.parseColor("#FFFFFF"),
-            keyPressedBg = Color.parseColor("#323236"),
-            actionKeyBg = Color.parseColor("#121214"),
-            actionKeyFg = Color.parseColor("#D1D1D6"),
-            enterKeyBg = Color.parseColor("#0A84FF"),
-            enterKeyFg = Color.parseColor("#FFFFFF"),
-            keyShadowColor = Color.TRANSPARENT,
-            popupBg = Color.parseColor("#2C2C2E"),
-            popupFg = Color.parseColor("#FFFFFF"),
-            chipBg = Color.parseColor("#161618"),
-            chipFg = Color.parseColor("#F2F2F7"),
-            cornerRadiusDp = 8.5f,
-            keyStrokeColor = Color.parseColor("#24FFFFFF"),
-            enterCornerRadiusDp = 18f
-        ),
-        KeyboardTheme(
-            id = ID_IOS26_TITANIUM,
-            name = "iOS 26 Titanium Graphite",
-            isFastMode = false,
-            bgColor = Color.parseColor("#161618"),
-            bgGradientEnd = Color.parseColor("#0E0E10"),
-            topBarBg = Color.parseColor("#1A1A1D"),
-            topBarDivider = Color.parseColor("#1AFFFFFF"),
-            keyBg = Color.parseColor("#2D2D31"),
-            keyFg = Color.parseColor("#F5F5F7"),
-            keyPressedBg = Color.parseColor("#44444A"),
-            actionKeyBg = Color.parseColor("#1F1F22"),
-            actionKeyFg = Color.parseColor("#C7C7CC"),
-            enterKeyBg = Color.parseColor("#0A84FF"),
-            enterKeyFg = Color.parseColor("#FFFFFF"),
-            keyShadowColor = Color.parseColor("#A0000000"),
-            popupBg = Color.parseColor("#3E3E44"),
-            popupFg = Color.parseColor("#FFFFFF"),
-            chipBg = Color.parseColor("#16FFFFFF"),
-            chipFg = Color.parseColor("#F5F5F7"),
-            cornerRadiusDp = 8.5f,
-            keyStrokeColor = Color.parseColor("#22FFFFFF"),
-            enterCornerRadiusDp = 18f
-        ),
-        KeyboardTheme(
-            id = ID_IOS26_MIDNIGHT,
-            name = "iOS 26 Midnight Indigo",
-            isFastMode = false,
-            bgColor = Color.parseColor("#10141F"),
-            bgGradientEnd = Color.parseColor("#0A0D15"),
-            topBarBg = Color.parseColor("#131826"),
-            topBarDivider = Color.parseColor("#18A5C8FF"),
-            keyBg = Color.parseColor("#22283A"),
-            keyFg = Color.parseColor("#F4F7FF"),
-            keyPressedBg = Color.parseColor("#353F5A"),
-            actionKeyBg = Color.parseColor("#171C2B"),
-            actionKeyFg = Color.parseColor("#B8C7E8"),
-            enterKeyBg = Color.parseColor("#0A84FF"),
-            enterKeyFg = Color.parseColor("#FFFFFF"),
-            keyShadowColor = Color.parseColor("#A8000000"),
-            popupBg = Color.parseColor("#2E374F"),
-            popupFg = Color.parseColor("#FFFFFF"),
-            chipBg = Color.parseColor("#1A5EA0FF"),
-            chipFg = Color.parseColor("#F4F7FF"),
-            cornerRadiusDp = 8.5f,
-            keyStrokeColor = Color.parseColor("#24A5C8FF"),
-            enterCornerRadiusDp = 18f
-        ),
-        KeyboardTheme(
-            id = ID_IOS26_VELVET,
-            name = "iOS 26 Deep Plum Dark",
-            isFastMode = false,
-            bgColor = Color.parseColor("#15111B"),
-            bgGradientEnd = Color.parseColor("#0D0A12"),
-            topBarBg = Color.parseColor("#191421"),
-            topBarDivider = Color.parseColor("#1AC4B5FD"),
-            keyBg = Color.parseColor("#292233"),
-            keyFg = Color.parseColor("#F6F3FF"),
-            keyPressedBg = Color.parseColor("#3E344E"),
-            actionKeyBg = Color.parseColor("#1C1724"),
-            actionKeyFg = Color.parseColor("#D5C8F5"),
-            enterKeyBg = Color.parseColor("#7C5CFF"),
-            enterKeyFg = Color.parseColor("#FFFFFF"),
-            keyShadowColor = Color.parseColor("#A4000000"),
-            popupBg = Color.parseColor("#382E47"),
-            popupFg = Color.parseColor("#FFFFFF"),
-            chipBg = Color.parseColor("#1E7C5CFF"),
-            chipFg = Color.parseColor("#F6F3FF"),
-            cornerRadiusDp = 8.5f,
-            keyStrokeColor = Color.parseColor("#24C4B5FD"),
-            enterCornerRadiusDp = 18f
-        ),
+        // 3. iOS Classic Dark
         KeyboardTheme(
             id = ID_IOS_DARK,
             name = "iOS Classic Dark",
@@ -208,51 +131,7 @@ object ThemePresets {
             chipBg = Color.parseColor("#1EFFFFFF"),
             chipFg = Color.parseColor("#F2F2F7")
         ),
-        // --- ULTRA-FAST DARK / BLACK THEMES (RGB_565, ZERO SHADOW/POPUP) ---
-        KeyboardTheme(
-            id = ID_FAST_BLACK,
-            name = "⚡ Fast Pitch Black (OLED Ultra RAM)",
-            isFastMode = true,
-            bgColor = Color.parseColor("#000000"),
-            topBarBg = Color.parseColor("#000000"),
-            topBarDivider = Color.parseColor("#16FFFFFF"),
-            keyBg = Color.parseColor("#16181D"),
-            keyFg = Color.parseColor("#F2F2F7"),
-            keyPressedBg = Color.parseColor("#2C303A"),
-            actionKeyBg = Color.parseColor("#0E1014"),
-            actionKeyFg = Color.parseColor("#A1A8B8"),
-            enterKeyBg = Color.parseColor("#0A84FF"),
-            enterKeyFg = Color.parseColor("#FFFFFF"),
-            keyShadowColor = Color.TRANSPARENT,
-            popupBg = Color.TRANSPARENT,
-            popupFg = Color.TRANSPARENT,
-            chipBg = Color.parseColor("#16181D"),
-            chipFg = Color.parseColor("#F2F2F7"),
-            cornerRadiusDp = 6f,
-            enterCornerRadiusDp = 16f
-        ),
-        KeyboardTheme(
-            id = ID_FAST_DARK,
-            name = "⚡ Fast Dark (Ultra RAM)",
-            isFastMode = true,
-            bgColor = Color.parseColor("#0F1115"),
-            topBarBg = Color.parseColor("#0F1115"),
-            topBarDivider = Color.parseColor("#14FFFFFF"),
-            keyBg = Color.parseColor("#1D2129"),
-            keyFg = Color.parseColor("#ECEFF4"),
-            keyPressedBg = Color.parseColor("#323946"),
-            actionKeyBg = Color.parseColor("#161920"),
-            actionKeyFg = Color.parseColor("#A3B0C2"),
-            enterKeyBg = Color.parseColor("#2563EB"),
-            enterKeyFg = Color.parseColor("#FFFFFF"),
-            keyShadowColor = Color.TRANSPARENT,
-            popupBg = Color.TRANSPARENT,
-            popupFg = Color.TRANSPARENT,
-            chipBg = Color.parseColor("#1D2129"),
-            chipFg = Color.parseColor("#ECEFF4"),
-            cornerRadiusDp = 5f
-        ),
-        // --- SIGNATURE DARK ACCENT THEMES ---
+        // 4. Carbon Stealth (AMOLED)
         KeyboardTheme(
             id = ID_CARBON_STEALTH,
             name = "Carbon Stealth (AMOLED)",
@@ -274,52 +153,6 @@ object ThemePresets {
             chipFg = Color.parseColor("#F1F5F9"),
             cornerRadiusDp = 7f,
             keyStrokeColor = Color.parseColor("#FF262A33")
-        ),
-        KeyboardTheme(
-            id = ID_MOCHA_ESPRESSO,
-            name = "Mocha Espresso (Warm Dark)",
-            isFastMode = false,
-            bgColor = Color.parseColor("#1F1917"),
-            bgGradientEnd = Color.parseColor("#161210"),
-            topBarBg = Color.parseColor("#241D1A"),
-            topBarDivider = Color.parseColor("#16FFEBD7"),
-            keyBg = Color.parseColor("#322925"),
-            keyFg = Color.parseColor("#F5ECE4"),
-            keyPressedBg = Color.parseColor("#473B35"),
-            actionKeyBg = Color.parseColor("#261F1C"),
-            actionKeyFg = Color.parseColor("#DECBB9"),
-            enterKeyBg = Color.parseColor("#D9822B"),
-            enterKeyFg = Color.parseColor("#FFFFFF"),
-            keyShadowColor = Color.parseColor("#A4000000"),
-            popupBg = Color.parseColor("#453933"),
-            popupFg = Color.parseColor("#F5ECE4"),
-            chipBg = Color.parseColor("#16FFEBD7"),
-            chipFg = Color.parseColor("#F5ECE4"),
-            cornerRadiusDp = 8f,
-            keyStrokeColor = Color.parseColor("#18FFDCBE"),
-            enterCornerRadiusDp = 9f
-        ),
-        KeyboardTheme(
-            id = ID_CYBER_EMERALD,
-            name = "Cyber Emerald (Dark)",
-            isFastMode = false,
-            bgColor = Color.parseColor("#0B1110"),
-            topBarBg = Color.parseColor("#0E1615"),
-            topBarDivider = Color.parseColor("#2210B981"),
-            keyBg = Color.parseColor("#14201E"),
-            keyFg = Color.parseColor("#ECFDF5"),
-            keyPressedBg = Color.parseColor("#1F3330"),
-            actionKeyBg = Color.parseColor("#0F1917"),
-            actionKeyFg = Color.parseColor("#A7F3D0"),
-            enterKeyBg = Color.parseColor("#10B981"),
-            enterKeyFg = Color.parseColor("#FFFFFF"),
-            keyShadowColor = Color.TRANSPARENT,
-            popupBg = Color.parseColor("#1A2D2A"),
-            popupFg = Color.parseColor("#ECFDF5"),
-            chipBg = Color.parseColor("#2010B981"),
-            chipFg = Color.parseColor("#ECFDF5"),
-            cornerRadiusDp = 7f,
-            keyStrokeColor = Color.parseColor("#3810B981")
         )
     )
 
@@ -330,7 +163,7 @@ class ThemePrefs(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("fast_ios_kb_prefs", Context.MODE_PRIVATE)
 
     var themeId: String
-        get() = prefs.getString("theme_id", ThemePresets.ID_IOS26_LIQUID_DARK) ?: ThemePresets.ID_IOS26_LIQUID_DARK
+        get() = prefs.getString("theme_id", ThemePresets.ID_IOS26_OBSIDIAN) ?: ThemePresets.ID_IOS26_OBSIDIAN
         set(value) = prefs.edit().putString("theme_id", value).apply()
 
     var keyLayoutStyle: KeyLayoutStyle
@@ -354,14 +187,6 @@ class ThemePrefs(context: Context) {
         set(value) = prefs.edit().putInt("bottom_padding_dp", value.coerceIn(0, 40)).apply()
 
     // --- INDIVIDUAL FEATURE ENABLE / DISABLE TOGGLES (ZERO-OVERHEAD WHEN OFF) ---
-
-    var enableSpatialDecoder: Boolean
-        get() = prefs.getBoolean("enable_spatial_decoder", true)
-        set(value) = prefs.edit().putBoolean("enable_spatial_decoder", value).apply()
-
-    var enableDynamicHitbox: Boolean
-        get() = prefs.getBoolean("enable_dynamic_hitbox", true)
-        set(value) = prefs.edit().putBoolean("enable_dynamic_hitbox", value).apply()
 
     var enableContextPrediction: Boolean
         get() = prefs.getBoolean("enable_context_prediction", true)
@@ -404,8 +229,6 @@ class ThemePrefs(context: Context) {
         .put("key_borders", keyBorders)
         .put("height_level", heightLevel)
         .put("bottom_padding_dp", bottomPaddingDp)
-        .put("enable_spatial_decoder", enableSpatialDecoder)
-        .put("enable_dynamic_hitbox", enableDynamicHitbox)
         .put("enable_context_prediction", enableContextPrediction)
         .put("enable_selection_repair", enableSelectionRepair)
         .put("enable_self_learning", enableSelfLearning)
@@ -421,8 +244,6 @@ class ThemePrefs(context: Context) {
         if (obj.has("key_borders")) keyBorders = obj.getBoolean("key_borders")
         if (obj.has("height_level")) heightLevel = obj.getInt("height_level")
         if (obj.has("bottom_padding_dp")) bottomPaddingDp = obj.getInt("bottom_padding_dp")
-        if (obj.has("enable_spatial_decoder")) enableSpatialDecoder = obj.getBoolean("enable_spatial_decoder")
-        if (obj.has("enable_dynamic_hitbox")) enableDynamicHitbox = obj.getBoolean("enable_dynamic_hitbox")
         if (obj.has("enable_context_prediction")) enableContextPrediction = obj.getBoolean("enable_context_prediction")
         if (obj.has("enable_selection_repair")) enableSelectionRepair = obj.getBoolean("enable_selection_repair")
         if (obj.has("enable_self_learning")) enableSelfLearning = obj.getBoolean("enable_self_learning")

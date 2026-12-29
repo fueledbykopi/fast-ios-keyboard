@@ -14,24 +14,23 @@ import android.os.Handler
 import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
-import com.fastios.keyboard.dict.TapPoint
 import com.fastios.keyboard.theme.KeyLayoutStyle
 import com.fastios.keyboard.theme.KeyboardTheme
 import com.fastios.keyboard.theme.ThemePresets
 import kotlin.math.abs
 
 /**
- * Single-View Canvas Keyboard (v1.3.0):
- * - Caches static key grid into an offscreen Bitmap (RGB_565 in Fast Mode)
+ * Single-View Canvas Keyboard (v1.5.0):
+ * - Caches static key grid into an offscreen Bitmap
  * - Supports 4 KeyLayoutStyles (Classic, +Number Row, Wide Space, Soft Pill)
  * - Supports 1px glass/AMOLED keyStrokeColor & pill enterCornerRadiusDp
- * - Captures exact normalized (row, col) TapPoint for Exact (x, y) Spatial Decoder
- * - Dynamic Hit-Box (toggleable), Long-Press Shift -> CAPS LOCK (toggleable), Long-Press Emoji -> Clipboard
+ * - Pure O(1) direct bounding-box hit testing (zero spatial/hitbox overhead)
+ * - Long-Press Shift -> CAPS LOCK (toggleable), Long-Press Emoji -> Clipboard
  */
 class KeyboardCanvasView(context: Context) : View(context) {
 
     interface Listener {
-        fun onKeyPress(key: KeySpec, tapPoint: TapPoint?)
+        fun onKeyPress(key: KeySpec)
         fun onShiftLongPress()
         fun onEmojiLongPress()
         fun onCursorMove(deltaSteps: Int)
@@ -47,22 +46,13 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private var layoutStyle: KeyLayoutStyle = KeyLayoutStyle.CLASSIC
     private var keyBorders: Boolean = true
     private var keyHeightDp: Float = 48f
-    private var enableDynamicHitbox: Boolean = true
-    private var enableSpatialDecoder: Boolean = true
     private var enableCapsLockHold: Boolean = true
 
     private var layoutMode: LayoutMode = LayoutMode.ALPHA
     private var shiftState: ShiftState = ShiftState.OFF
-    private var likelyNextCharMask: Int = 0
 
     private val density = resources.displayMetrics.density
     private val keyBoxes = ArrayList<KeyBox>(52)
-    private var alphaGridTop: Float = 0f
-    private var alphaRowHeight: Float = 1f
-    private var alphaRowGap: Float = 0f
-    private var alphaLeftPad: Float = 0f
-    private var alphaUnitW: Float = 1f
-    private var alphaKeyGapX: Float = 0f
 
     private var staticCache: Bitmap? = null
 
@@ -89,8 +79,6 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
     private var touchDownX: Float = 0f
     private var touchDownY: Float = 0f
-    private var lastTouchX: Float = 0f
-    private var lastTouchY: Float = 0f
     private var lastGestureX: Float = 0f
     private var isSpaceCursorDragging: Boolean = false
     private var isBackspaceSwiping: Boolean = false
@@ -123,8 +111,6 @@ class KeyboardCanvasView(context: Context) : View(context) {
         style: KeyLayoutStyle,
         borders: Boolean,
         heightDp: Float,
-        dynamicHitbox: Boolean,
-        spatialDecoder: Boolean,
         capsLockHold: Boolean
     ) {
         val geomChanged = abs(keyHeightDp - heightDp) > 0.1f || layoutStyle != style
@@ -133,10 +119,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
         layoutStyle = style
         keyBorders = borders
         keyHeightDp = heightDp
-        enableDynamicHitbox = dynamicHitbox
-        enableSpatialDecoder = spatialDecoder
         enableCapsLockHold = capsLockHold
-        if (!dynamicHitbox) likelyNextCharMask = 0
 
         if (geomChanged && width > 0 && height > 0) {
             buildKeyGeometry(width, height)
@@ -160,10 +143,6 @@ class KeyboardCanvasView(context: Context) : View(context) {
         buildKeyGeometry(width, height)
         invalidateCache()
         if (modeChanged) requestLayout() else invalidate()
-    }
-
-    fun setLikelyNextCharMask(mask: Int) {
-        likelyNextCharMask = mask
     }
 
     fun releaseBitmaps() {
@@ -228,13 +207,6 @@ class KeyboardCanvasView(context: Context) : View(context) {
         val innerW = w - 2 * padH
         val unitKeyW = (innerW - 9 * keyGapX) / 10f
 
-        alphaGridTop = padTop + if (hasNumRow()) numRowHeight + rowGapY else 0f
-        alphaRowHeight = mainRowH
-        alphaRowGap = rowGapY
-        alphaLeftPad = padH
-        alphaUnitW = unitKeyW
-        alphaKeyGapX = keyGapX
-
         var y = padTop
         val alphaRow2Idx = if (hasNumRow()) 2 else 1
         for ((rowIdx, row) in rows.withIndex()) {
@@ -263,15 +235,6 @@ class KeyboardCanvasView(context: Context) : View(context) {
             }
             y += rH + rowGapY
         }
-    }
-
-    private fun toTapPoint(x: Float, y: Float): TapPoint? {
-        if (!enableSpatialDecoder || layoutMode != LayoutMode.ALPHA || alphaUnitW <= 0f || alphaRowHeight <= 0f) return null
-        // Subtract 0.5 so tapping the exact center of 'q' maps to (row=0.0, col=0.0), matching MmapDictionary.KEY_POS
-        val row = (y - alphaGridTop) / (alphaRowHeight + alphaRowGap) - 0.5f
-        val col = (x - alphaLeftPad) / (alphaUnitW + alphaKeyGapX) - 0.5f
-        if (row < -0.6f || row > 2.7f) return null
-        return TapPoint(row.coerceIn(-0.4f, 2.5f), col.coerceIn(-0.4f, 9.4f))
     }
 
     private fun ensureStaticCache(w: Int, h: Int) {
@@ -403,51 +366,9 @@ class KeyboardCanvasView(context: Context) : View(context) {
     }
 
     private fun findKeyAt(x: Float, y: Float): KeyBox? {
-        var directHit: KeyBox? = null
         for (box in keyBoxes) {
-            if (box.rect.contains(x, y)) {
-                directHit = box
-                break
-            }
+            if (box.rect.contains(x, y)) return box
         }
-
-        if (enableDynamicHitbox && layoutMode == LayoutMode.ALPHA && likelyNextCharMask != 0 &&
-            (directHit == null || (directHit.spec.type == KeyType.CHAR && !directHit.spec.isNumberRow))
-        ) {
-            val edgeMarginX = dp(10f)
-            val edgeMarginY = dp(10f)
-            val isNearEdge = directHit == null ||
-                x < directHit.rect.left + edgeMarginX ||
-                x > directHit.rect.right - edgeMarginX ||
-                y < directHit.rect.top + edgeMarginY ||
-                y > directHit.rect.bottom - edgeMarginY
-
-            if (isNearEdge) {
-                var best: KeyBox? = null
-                var bestScore = Float.MAX_VALUE
-                for (box in keyBoxes) {
-                    if (directHit != null && (box.spec.type != KeyType.CHAR || box.spec.isNumberRow)) continue
-                    val dx = x - box.rect.centerX()
-                    val dy = y - box.rect.centerY()
-                    var distSq = dx * dx + dy * dy
-                    if (box.spec.type == KeyType.CHAR && box.spec.output.length == 1) {
-                        val c = box.spec.output[0].lowercaseChar() - 'a'
-                        if (c in 0..25 && (likelyNextCharMask and (1 shl c)) != 0) {
-                            // 0.28f shifts effective border by ~4-5dp into neighbor key for off-center slips
-                            distSq *= 0.28f
-                        }
-                    }
-                    if (distSq < bestScore) {
-                        bestScore = distSq
-                        best = box
-                    }
-                }
-                if (best != null) return best
-            }
-        }
-
-        if (directHit != null) return directHit
-
         var best: KeyBox? = null
         var bestDist = Float.MAX_VALUE
         for (box in keyBoxes) {
@@ -468,7 +389,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 val idx = event.actionIndex
                 val prev = activeKey
                 if (prev != null && prev.spec.type == KeyType.CHAR) {
-                    listener?.onKeyPress(prev.spec, toTapPoint(lastTouchX, lastTouchY))
+                    listener?.onKeyPress(prev.spec)
                 }
                 holdHandler.removeCallbacks(backspaceRepeater)
                 holdHandler.removeCallbacks(shiftLongPressRunner)
@@ -477,8 +398,6 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 activePointerId = event.getPointerId(idx)
                 touchDownX = event.getX(idx)
                 touchDownY = event.getY(idx)
-                lastTouchX = touchDownX
-                lastTouchY = touchDownY
                 lastGestureX = touchDownX
                 isSpaceCursorDragging = false
                 isBackspaceSwiping = false
@@ -501,8 +420,6 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 if (idx < 0) return true
                 val x = event.getX(idx)
                 val y = event.getY(idx)
-                lastTouchX = x
-                lastTouchY = y
                 val current = activeKey ?: return true
 
                 if (current.spec.type == KeyType.SPACE) {
@@ -555,7 +472,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
                 val key = activeKey
                 if (key != null && !isSpaceCursorDragging && !isBackspaceSwiping && !longPressFired) {
-                    listener?.onKeyPress(key.spec, toTapPoint(lastTouchX, lastTouchY))
+                    listener?.onKeyPress(key.spec)
                 }
                 activeKey = null
                 activePointerId = MotionEvent.INVALID_POINTER_ID
